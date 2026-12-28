@@ -1,6 +1,6 @@
 #!/bin/bash
 # ==============================================================================
-# GRE / GRETAP / Direct + Backhaul/FRP  Reverse Tunnel Manager  v6.2
+# GRE / GRETAP / Direct + Backhaul/FRP  Reverse Tunnel Manager  v6.3
 #
 #   Iran  server : TUN_IR_IP   <== GRE, GRETAP or Direct (MTU/MSS fixed in GRE/GRETAP) ==>   Kharej client : TUN_KH_IP
 #
@@ -9,6 +9,36 @@
 #        -> core control + data channels travel INSIDE the GRE/GRETAP link, or straight
 #           over the public IP when Direct mode is used
 #        -> core client on Kharej -> 127.0.0.1:TARGET_PORT on the Kharej box
+#
+# Fixed in v6.4 (GRE / GRETAP 10.0.0.1 <-> 10.0.0.2 connectivity fixes)
+#   1. Fixed fatal bash bug `local tries=10` used outside a function in gretap-ctl.sh `prestart`.
+#   2. Fixed missing `filter OUTPUT -o $IFACE -j ACCEPT` (strict OUTPUT firewalls dropped GRE/GRETAP replies)
+#      and allowed outer IPv4 ICMP from REMOTE_IP (for PMTUD Fragmentation Needed).
+#   3. Fixed strict reverse-path filtering (`rp_filter`) on the physical egress NIC (Linux evaluates
+#      max(all, phys_if), so clearing only `all`/`default`/`$IFACE` left `eth0`/`ens3` dropping GRE).
+#   4. Cleaned up BOTH `gretun1` and `gretap1` before creating `$IFACE` so switching between GRE and
+#      GRETAP never leaves a stale peer interface stealing protocol-47 packets or `10.0.0.1/30`.
+#   5. Added explicit host route `ip route replace $PEER_IP/32 dev $IFACE src $SELF_IP` so overlapping
+#      datacenter/VPN/Docker `10.x.x.x` routes cannot hijack `10.0.0.1 <-> 10.0.0.2`.
+#   6. Added 1:1 NAT detection (falls back to outbound `src` IP if LOCAL_IP is not assigned on this host),
+#      optional `dev $phys_if` binding, explicit ARP flags for GRETAP, and `172.16.1.1/172.16.1.2` +
+#      custom IPv4 pair selection in `choose_ipset`.
+#   7. Expanded `diagnose()` for GRE/GRETAP to report route, rp_filter, LOCAL_IP NAT mismatch,
+#      GRETAP ARP state, and RX/TX packet counters (pinpointing ISP/DC protocol-47 filtering).
+#
+# Added in v6.3
+#   1. Added custom high-speed anti-DPI FRP v0.61.1 transports:
+#      - tls-frag     : ClientHello/SNI TCP fragmentation, no 0x17 head byte, zero post-handshake overhead
+#      - stealth      : X25519 + XChaCha20-Poly1305/ChaCha20-Poly1305 random-wire TCP + anti-replay + nginx decoy
+#      - wss-stealth  : TLS-fragmented WSS with custom wsPath/Host/HMAC header + decoy HTTP server
+#      - obfs-kcp     : Low-latency tuned KCP (fast/turbo/balanced) over XChaCha20-Poly1305 UDP + random padding
+#      - quic-h3      : High-BDP tuned QUIC with HTTP/3 ("h3") ALPN mimicry
+#      - quic-h3-obfs : High-BDP tuned QUIC-h3 with XChaCha20-Poly1305 UDP packet masking
+#   2. Updated FRP and Backhaul download URLs to the provided custom builds (amd64 & arm64).
+#   3. Automatically isolates frps's unused TCP bindPort on stealth / wss-stealth so only
+#      CTRL_PORT needs to be exposed in the firewall, and avoids port clashes with allowPorts.
+#   4. Synced all anti-DPI options (obfsKey, wsPath, wsHost, tls.serverName, tlsFrag*, paddingMax,
+#      kcpMode) between tunnel.conf, frps/frpc TOML configs, and gretap-ctl.sh firewall rules.
 #
 # Fixed in v6.2
 #   1. Dual-stack IPv4+IPv6 port forwarding on Iran for BOTH Backhaul and FRP
@@ -39,7 +69,7 @@
 #      when entering FRP ports on Kharej.
 # ==============================================================================
 
-VERSION="6.2"
+VERSION="6.4"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -61,10 +91,16 @@ LEGACY_FRPS_BIN="/usr/local/bin/frps-gretap"
 LEGACY_FRPC_BIN="/usr/local/bin/frpc-gretap"
 LEGACY_FRP_SVC="frp-tunnel.service"
 
-# the new, supported FRP core (v6.0+)
+# the new, supported FRP core (custom anti-DPI v0.61.1 build)
 FRP_VERSION="0.61.1"
 FRPS_BIN="/usr/local/bin/frps-core"
 FRPC_BIN="/usr/local/bin/frpc-core"
+
+# custom release URLs
+FRP_AMD64_URL="https://github.com/user-attachments/files/36937008/frp_0.61.1_linux_amd64.tar.gz"
+FRP_ARM64_URL="https://github.com/user-attachments/files/36936970/frp_0.61.1_linux_arm64.tar.gz"
+BACKHAUL_AMD64_URL="https://github.com/user-attachments/files/36917569/backhaul_linux_amd64.tar.gz"
+BACKHAUL_ARM64_URL="https://github.com/user-attachments/files/36917546/backhaul_linux_arm64.tar.gz"
 
 UNIT_DIR="/etc/systemd/system"
 LINK_SVC="gretap-tunnel.service"
@@ -79,16 +115,16 @@ MTU_VAL_V4="1400"
 MTU_VAL_V6="1360"
 MTU_VAL="$MTU_VAL_V4"
 
-# local tunnel IP pairs (index 0 = option 1, index 1 = option 2) - unused in Direct mode
-IPSET_IR=("10.0.0.1"  "203.0.113.10")
-IPSET_KH=("10.0.0.2"  "203.0.113.20")
-IPSET_PFX=("30"       "27")
+# local tunnel IP pairs (index 0 = option 1, index 1 = option 2, index 2 = option 3) - unused in Direct mode
+IPSET_IR=("10.0.0.1"  "203.0.113.10"  "172.16.1.1")
+IPSET_KH=("10.0.0.2"  "203.0.113.20"  "172.16.1.2")
+IPSET_PFX=("30"       "27"            "30")
 
 # tunnel cores
 CORES=(backhaul frp)
 CORE_DESCS=(
     "Backhaul - lean reverse tunnel, fewest moving parts (recommended)"
-    "FRP v$FRP_VERSION - fast reverse proxy, adds kcp/quic/websocket transports"
+    "FRP v$FRP_VERSION (anti-DPI) - fast reverse proxy + tls-frag/stealth/wss-stealth/obfs-kcp/quic-h3"
 )
 
 # Backhaul transports
@@ -103,14 +139,20 @@ BACKHAUL_PROTO_DESCS=(
     "WebSocket + TLS + multiplexing"
 )
 
-# FRP transports
-FRP_PROTOS=(tcp kcp quic websocket wss)
+# FRP transports (legacy + custom anti-DPI v0.61.1 transports)
+FRP_PROTOS=(tcp kcp quic websocket wss tls-frag stealth wss-stealth obfs-kcp quic-h3 quic-h3-obfs)
 FRP_PROTO_DESCS=(
-    "plain TCP: lowest overhead, fastest in most cases (recommended; TLS is already on by default)"
-    "KCP: UDP-based, often better on lossy/high-latency links, more CPU/bandwidth"
-    "QUIC: UDP-based, multiplexed, good on lossy/high-latency links"
-    "WebSocket: rides as HTTP(S)-looking traffic, useful behind strict filters"
-    "WebSocket + explicit TLS (wss)"
+    "plain TCP: lowest overhead, fastest in most cases (TLS is on by default)"
+    "KCP: tuned low-latency UDP, good on lossy links"
+    "QUIC: tuned high-BDP UDP (alpn: frp), multiplexed"
+    "WebSocket: legacy /~!frp HTTP(S)-looking transport"
+    "WebSocket + explicit TLS (wss, legacy /~!frp)"
+    "[Anti-DPI] TLS ClientHello/SNI fragmentation, no 0x17 byte, full line speed"
+    "[Anti-DPI] Stealth TCP: X25519 + XChaCha20-Poly1305 random noise + nginx decoy (recommended)"
+    "[Anti-DPI] WSS Stealth: TLS-frag + custom wsPath/Host + HMAC header + decoy web page"
+    "[Anti-DPI] Obfs KCP: XChaCha20-Poly1305 encrypted & padded low-latency UDP (lossy links)"
+    "[Anti-DPI] QUIC-H3: high-BDP UDP with HTTP/3 ('h3') ALPN mimicry"
+    "[Anti-DPI] QUIC-H3 Obfs: QUIC-H3 wrapped in XChaCha20-Poly1305 UDP masking"
 )
 
 # connection profiles (must be the same on both servers, same menu for either core)
@@ -236,10 +278,14 @@ canon_ip() {
     fi
 }
 
-valid_port()  { [[ $1 =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
-valid_token() { [[ $1 =~ ^[A-Za-z0-9._~@%+=-]{1,64}$ ]]; }
+valid_port()      { [[ $1 =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
+valid_pfx4()      { [[ $1 =~ ^[0-9]{1,2}$ ]] && (( 10#$1 >= 8 && 10#$1 <= 30 )); }
+valid_token()     { [[ $1 =~ ^[A-Za-z0-9._~@%+=-]{1,64}$ ]]; }
+valid_opt_token() { [[ -z $1 || $1 =~ ^[A-Za-z0-9._~@%+=-]{1,64}$ ]]; }
+valid_ws_path()   { [[ $1 =~ ^/[A-Za-z0-9._~/-]{0,120}$ ]]; }
+valid_opt_host()  { [[ -z $1 || $1 =~ ^[A-Za-z0-9.-]{1,120}$ ]]; }
 MENU_MAX=1
-valid_menu()  { [[ $1 =~ ^[0-9]{1,2}$ ]] && (( 10#$1 >= 1 && 10#$1 <= MENU_MAX )); }
+valid_menu()      { [[ $1 =~ ^[0-9]{1,2}$ ]] && (( 10#$1 >= 1 && 10#$1 <= MENU_MAX )); }
 
 strip_ansi() { sed 's/\x1b\[[0-9;]*[A-Za-z]//g'; }
 
@@ -278,10 +324,39 @@ ping_peer() { # target [extra ping args...]
 # is the control-channel wire protocol UDP-based for the chosen core?
 ctrl_proto_is_udp() {
     if [[ $CORE == frp ]]; then
-        [[ $PROTO == kcp || $PROTO == quic ]]
+        [[ $PROTO == kcp || $PROTO == quic || $PROTO == obfs-kcp || $PROTO == quic-h3 || $PROTO == quic-h3-obfs ]]
     else
         [[ $PROTO == udp ]]
     fi
+}
+
+# does this FRP protocol run its main listener on a dedicated TCP bind port
+# (meaning frps's default bindPort must sit on a separate unused aux port)?
+frp_uses_dedicated_tcp_port() {
+    [[ $CORE == frp && ( $PROTO == stealth || $PROTO == wss-stealth ) ]]
+}
+
+# does this FRP protocol use obfsKey?
+frp_uses_obfs_key() {
+    [[ $CORE == frp && ( $PROTO == stealth || $PROTO == wss-stealth || $PROTO == obfs-kcp || $PROTO == quic-h3-obfs ) ]]
+}
+
+# does this FRP protocol use TLS fragmentation + custom SNI?
+frp_uses_tls_frag() {
+    [[ $CORE == frp && ( $PROTO == tls-frag || $PROTO == wss-stealth ) ]]
+}
+
+# does this FRP protocol use KCP mode tuning?
+frp_uses_kcp() {
+    [[ $CORE == frp && ( $PROTO == kcp || $PROTO == obfs-kcp ) ]]
+}
+
+# the transport.protocol value written into frpc's TOML
+frp_client_protocol() {
+    case $PROTO in
+        quic-h3-obfs) echo "quic-h3" ;;
+        *)            echo "$PROTO" ;;
+    esac
 }
 
 # parse_ports "1080, 443, 8443=443" -> PORT_MAP=("1080=1080" "443=443" "8443=443")
@@ -341,10 +416,10 @@ listener_conflicts() { # proto port [any|bind]
 }
 
 # conflicts on the control port, depending on the chosen core/protocol.
-# Note: FRP always opens TCP bindPort even when kcpBindPort/quicBindPort is used.
+# Note: FRP always opens TCP bindPort even when UDP bind ports are used.
 ctrl_conflicts() {
     {
-        if [[ $CORE == frp && ( $PROTO == kcp || $PROTO == quic ) ]]; then
+        if [[ $CORE == frp ]] && ctrl_proto_is_udp; then
             listener_conflicts tcp "$CTRL_PORT" bind | sed 's/^/tcp: /'
             listener_conflicts udp "$CTRL_PORT" bind | sed 's/^/udp: /'
         elif ctrl_proto_is_udp; then
@@ -355,13 +430,32 @@ ctrl_conflicts() {
     } | sed '/^$/d'
 }
 
-pick_free_port() {
-    local i p
-    for i in $(seq 1 60); do
+pick_free_port() { # [space-separated excluded ports]
+    local excl=" ${1:-} " i p
+    for i in $(seq 1 100); do
         p=$(( (RANDOM % 20000) + 20000 ))
+        [[ $excl == *" $p "* ]] && continue
         [[ -z $(ss -H -ltn "sport = :$p" 2>/dev/null) && -z $(ss -H -lun "sport = :$p" 2>/dev/null) ]] && { echo "$p"; return; }
     done
     echo 28080
+}
+
+ensure_frp_aux_port() {
+    if ! frp_uses_dedicated_tcp_port || [[ $ROLE != iran ]]; then
+        FRP_AUX_PORT=""
+        return 0
+    fi
+    local excl="$CTRL_PORT" m pub
+    for m in ${PORTS:-}; do
+        pub=${m%%=*}
+        excl+=" $pub"
+    done
+    if [[ -n ${FRP_AUX_PORT:-} ]] && valid_port "$FRP_AUX_PORT" && [[ " $excl " != *" $FRP_AUX_PORT "* ]]; then
+        if [[ -z $(listener_conflicts tcp "$FRP_AUX_PORT" bind) ]]; then
+            return 0
+        fi
+    fi
+    FRP_AUX_PORT=$(pick_free_port "$excl")
 }
 
 # ------------------------------------------------------------------------------
@@ -486,33 +580,43 @@ save_conf() {
     install -m 600 /dev/null "$CONF_FILE"
     {
         echo "# generated by gre-tunnel-manager v$VERSION - edit via the menu"
-        printf 'ROLE=%q\n'       "$ROLE"
-        printf 'CORE=%q\n'       "$CORE"
-        printf 'PROFILE=%q\n'    "${PROFILE:-balance}"
-        printf 'IP_VER=%q\n'     "${IP_VER:-4}"
-        printf 'LINK_TYPE=%q\n'  "$LINK_TYPE"
-        printf 'IFACE=%q\n'      "$IFACE"
-        printf 'LOCAL_IP=%q\n'   "$LOCAL_IP"
-        printf 'REMOTE_IP=%q\n'  "$REMOTE_IP"
-        printf 'TUN_IR_IP=%q\n'  "$TUN_IR_IP"
-        printf 'TUN_KH_IP=%q\n'  "$TUN_KH_IP"
-        printf 'PFX=%q\n'        "${PFX:-}"
-        printf 'SELF_IP=%q\n'    "$SELF_IP"
-        printf 'PEER_IP=%q\n'    "$PEER_IP"
-        printf 'FWD_BIND_IP=%q\n' "${FWD_BIND_IP:-::}"
-        printf 'CTRL_PORT=%q\n'  "$CTRL_PORT"
-        printf 'TOKEN=%q\n'      "$TOKEN"
-        printf 'PROTO=%q\n'      "$PROTO"
-        printf 'ACCEPT_UDP=%q\n' "${ACCEPT_UDP:-0}"
-        printf 'FWD_TCP=%q\n'    "$FWD_TCP"
-        printf 'FWD_UDP=%q\n'    "$FWD_UDP"
-        printf 'PORTS=%q\n'      "${PORTS:-}"
-        printf 'MSS_VAL=%q\n'    "$MSS_VAL"
-        printf 'MTU_VAL=%q\n'    "$MTU_VAL"
-        printf 'CORE_BIN=%q\n'   "$CORE_BIN"
-        printf 'CORE_CONF=%q\n'  "$CORE_CONF"
-        printf 'TLS_CERT=%q\n'   "$TLS_CERT"
-        printf 'TLS_KEY=%q\n'    "$TLS_KEY"
+        printf 'ROLE=%q\n'           "$ROLE"
+        printf 'CORE=%q\n'           "$CORE"
+        printf 'PROFILE=%q\n'        "${PROFILE:-balance}"
+        printf 'IP_VER=%q\n'         "${IP_VER:-4}"
+        printf 'LINK_TYPE=%q\n'      "$LINK_TYPE"
+        printf 'IFACE=%q\n'          "$IFACE"
+        printf 'LOCAL_IP=%q\n'       "$LOCAL_IP"
+        printf 'REMOTE_IP=%q\n'      "$REMOTE_IP"
+        printf 'TUN_IR_IP=%q\n'      "$TUN_IR_IP"
+        printf 'TUN_KH_IP=%q\n'      "$TUN_KH_IP"
+        printf 'PFX=%q\n'            "${PFX:-}"
+        printf 'SELF_IP=%q\n'        "$SELF_IP"
+        printf 'PEER_IP=%q\n'        "$PEER_IP"
+        printf 'FWD_BIND_IP=%q\n'    "${FWD_BIND_IP:-::}"
+        printf 'CTRL_PORT=%q\n'      "$CTRL_PORT"
+        printf 'FRP_AUX_PORT=%q\n'   "${FRP_AUX_PORT:-}"
+        printf 'TOKEN=%q\n'          "$TOKEN"
+        printf 'PROTO=%q\n'          "$PROTO"
+        printf 'ACCEPT_UDP=%q\n'     "${ACCEPT_UDP:-0}"
+        printf 'FWD_TCP=%q\n'        "$FWD_TCP"
+        printf 'FWD_UDP=%q\n'        "$FWD_UDP"
+        printf 'PORTS=%q\n'          "${PORTS:-}"
+        printf 'MSS_VAL=%q\n'        "$MSS_VAL"
+        printf 'MTU_VAL=%q\n'        "$MTU_VAL"
+        printf 'CORE_BIN=%q\n'       "$CORE_BIN"
+        printf 'CORE_CONF=%q\n'      "$CORE_CONF"
+        printf 'TLS_CERT=%q\n'       "$TLS_CERT"
+        printf 'TLS_KEY=%q\n'        "$TLS_KEY"
+        printf 'OBFS_KEY=%q\n'       "${OBFS_KEY:-}"
+        printf 'WS_PATH=%q\n'        "${WS_PATH:-/ws}"
+        printf 'WS_HOST=%q\n'        "${WS_HOST:-}"
+        printf 'TLS_SNI=%q\n'        "${TLS_SNI:-}"
+        printf 'KCP_MODE=%q\n'       "${KCP_MODE:-fast}"
+        printf 'TLS_FRAG_MIN=%q\n'   "${TLS_FRAG_MIN:-24}"
+        printf 'TLS_FRAG_MAX=%q\n'   "${TLS_FRAG_MAX:-64}"
+        printf 'TLS_FRAG_DELAY=%q\n' "${TLS_FRAG_DELAY:-8}"
+        printf 'STEALTH_PAD_MAX=%q\n' "${STEALTH_PAD_MAX:-64}"
         printf 'FRP_HB_INTERVAL=%q\n' "${FRP_HB_INTERVAL:-30}"
         printf 'FRP_HB_TIMEOUT=%q\n'  "${FRP_HB_TIMEOUT:-90}"
         printf 'FRP_POOL_COUNT=%q\n'  "${FRP_POOL_COUNT:-8}"
@@ -528,6 +632,7 @@ load_conf() {
     # defaults / names used by older versions so an old install is still understood
     LINK_TYPE=${LINK_TYPE:-gretap}
     CTRL_PORT=${CTRL_PORT:-${BH_PORT:-}}
+    FRP_AUX_PORT=${FRP_AUX_PORT:-}
     TOKEN=${TOKEN:-${BH_TOKEN:-}}
     PROTO=${PROTO:-${BH_TRANS:-tcp}}
     PFX=${PFX:-30}
@@ -536,6 +641,15 @@ load_conf() {
     PROFILE=${PROFILE:-balance}
     IP_VER=${IP_VER:-4}
     CORE=${CORE:-backhaul}
+    OBFS_KEY=${OBFS_KEY:-}
+    WS_PATH=${WS_PATH:-/ws}
+    WS_HOST=${WS_HOST:-}
+    TLS_SNI=${TLS_SNI:-}
+    KCP_MODE=${KCP_MODE:-fast}
+    TLS_FRAG_MIN=${TLS_FRAG_MIN:-24}
+    TLS_FRAG_MAX=${TLS_FRAG_MAX:-64}
+    TLS_FRAG_DELAY=${TLS_FRAG_DELAY:-8}
+    STEALTH_PAD_MAX=${STEALTH_PAD_MAX:-64}
     LOCAL_IP=$(canon_ip "${LOCAL_IP:-}")
     REMOTE_IP=$(canon_ip "${REMOTE_IP:-}")
     TUN_IR_IP=$(canon_ip "$TUN_IR_IP")
@@ -617,22 +731,50 @@ write_backhaul_conf() {
     } > "$CORE_CONF"
 }
 
-# FRP TOML config.
+# FRP TOML config (supports legacy + custom anti-DPI v0.61.1 transports).
 # Control plane binds bindAddr (TUN_IR_IP - isolated inside GRE/GRETAP or public
-# IP in Direct mode). Forwarded ports bind proxyBindAddr (dual-stack "::" when
-# IPv6 is enabled, or "0.0.0.0" otherwise) so BOTH IPv4 and IPv6 public traffic
-# hitting Iran is forwarded cleanly across any tunnel type.
+# IP in Direct mode). For dedicated TCP anti-DPI transports (stealth, wss-stealth),
+# frps places the unused default bindPort on FRP_AUX_PORT (not opened in firewall)
+# and exposes the active listener directly on CTRL_PORT.
+# Forwarded ports bind proxyBindAddr (dual-stack "::" when IPv6 is enabled, or
+# "0.0.0.0" otherwise) so BOTH IPv4 and IPv6 public traffic hitting Iran is
+# forwarded cleanly across any tunnel type.
 write_frp_conf() {
-    local m pub tgt
+    local m pub tgt eff_obfs cli_proto
+    eff_obfs=${OBFS_KEY:-$TOKEN}
+    cli_proto=$(frp_client_protocol)
     {
         if [[ $ROLE == iran ]]; then
             echo "bindAddr = \"$TUN_IR_IP\""
-            echo "bindPort = $CTRL_PORT"
+            if frp_uses_dedicated_tcp_port; then
+                ensure_frp_aux_port
+                echo "bindPort = $FRP_AUX_PORT"
+            else
+                echo "bindPort = $CTRL_PORT"
+            fi
             echo "proxyBindAddr = \"${FWD_BIND_IP:-0.0.0.0}\""
-            [[ $PROTO == kcp  ]] && echo "kcpBindPort = $CTRL_PORT"
-            [[ $PROTO == quic ]] && echo "quicBindPort = $CTRL_PORT"
+            case $PROTO in
+                kcp)          echo "kcpBindPort = $CTRL_PORT" ;;
+                quic|quic-h3) echo "quicBindPort = $CTRL_PORT" ;;
+                stealth)      echo "stealthBindPort = $CTRL_PORT" ;;
+                wss-stealth)  echo "wssStealthBindPort = $CTRL_PORT" ;;
+                obfs-kcp)     echo "obfsKcpBindPort = $CTRL_PORT" ;;
+                quic-h3-obfs) echo "obfsQuicBindPort = $CTRL_PORT" ;;
+            esac
             echo "transport.tcpMux = ${FRP_TCP_MUX:-false}"
             echo "transport.heartbeatTimeout = ${FRP_HB_TIMEOUT:-90}"
+            if frp_uses_obfs_key; then
+                echo "transport.antiDPI.obfsKey = \"$eff_obfs\""
+            fi
+            if [[ $PROTO == wss-stealth ]]; then
+                echo "transport.antiDPI.wsPath = \"${WS_PATH:-/ws}\""
+            fi
+            if [[ $PROTO == stealth || $PROTO == obfs-kcp || $PROTO == quic-h3-obfs ]]; then
+                echo "transport.antiDPI.paddingMax = ${STEALTH_PAD_MAX:-64}"
+            fi
+            if frp_uses_kcp; then
+                echo "transport.antiDPI.kcpMode = \"${KCP_MODE:-fast}\""
+            fi
             echo "auth.method = \"token\""
             echo "auth.token = \"$TOKEN\""
             echo "log.level = \"info\""
@@ -647,11 +789,38 @@ write_frp_conf() {
         else
             echo "serverAddr = \"$TUN_IR_IP\""
             echo "serverPort = $CTRL_PORT"
-            echo "transport.protocol = \"$PROTO\""
+            echo "transport.protocol = \"$cli_proto\""
             echo "transport.heartbeatInterval = ${FRP_HB_INTERVAL:-30}"
             echo "transport.heartbeatTimeout = ${FRP_HB_TIMEOUT:-90}"
             echo "transport.poolCount = ${FRP_POOL_COUNT:-8}"
             echo "transport.tcpMux = ${FRP_TCP_MUX:-false}"
+            if [[ -n ${TLS_SNI:-} ]]; then
+                echo "transport.tls.enable = true"
+                echo "transport.tls.serverName = \"$TLS_SNI\""
+            fi
+            # Only emit obfsKey for modes that require it; quic-h3 MUST keep it unset
+            # so it runs unmasked HTTP/3 ("h3") ALPN mimicry on quicBindPort.
+            if frp_uses_obfs_key; then
+                echo "transport.antiDPI.obfsKey = \"$eff_obfs\""
+            fi
+            if [[ $PROTO == wss-stealth ]]; then
+                echo "transport.antiDPI.wsPath = \"${WS_PATH:-/ws}\""
+                if [[ -n ${WS_HOST:-} ]]; then
+                    echo "transport.antiDPI.wsHost = \"$WS_HOST\""
+                fi
+            fi
+            if frp_uses_tls_frag; then
+                echo "transport.antiDPI.tlsFragEnable = true"
+                echo "transport.antiDPI.tlsFragMin = ${TLS_FRAG_MIN:-24}"
+                echo "transport.antiDPI.tlsFragMax = ${TLS_FRAG_MAX:-64}"
+                echo "transport.antiDPI.tlsFragDelayMs = ${TLS_FRAG_DELAY:-8}"
+            fi
+            if [[ $PROTO == stealth || $PROTO == obfs-kcp || $PROTO == quic-h3-obfs ]]; then
+                echo "transport.antiDPI.paddingMax = ${STEALTH_PAD_MAX:-64}"
+            fi
+            if frp_uses_kcp; then
+                echo "transport.antiDPI.kcpMode = \"${KCP_MODE:-fast}\""
+            fi
             echo "auth.method = \"token\""
             echo "auth.token = \"$TOKEN\""
             echo "log.level = \"info\""
@@ -727,7 +896,7 @@ has_ipv6() {
 # is the control-channel wire protocol UDP-based for the chosen core?
 ctrl_is_udp() {
     if [[ $CORE == frp ]]; then
-        [[ $PROTO == kcp || $PROTO == quic ]]
+        [[ $PROTO == kcp || $PROTO == quic || $PROTO == obfs-kcp || $PROTO == quic-h3 || $PROTO == quic-h3-obfs ]]
     else
         [[ $PROTO == udp ]]
     fi
@@ -813,7 +982,7 @@ apply_rules() {
     if [[ $LINK_TYPE == direct ]]; then
         # Direct mode: open control port on TUN_IR_IP (Iran) and allow outbound/return on Kharej.
         if [[ $ROLE == iran ]]; then
-            if [[ $CORE == frp && ( $PROTO == kcp || $PROTO == quic ) ]]; then
+            if [[ $CORE == frp ]] && ctrl_is_udp; then
                 fw_accept_dst_dport "$TUN_IR_IP" udp "$CTRL_PORT"
                 fw_accept_dst_dport "$TUN_IR_IP" tcp "$CTRL_PORT"
             elif ctrl_is_udp; then
@@ -848,13 +1017,16 @@ apply_rules() {
         # GRE / GRETAP mode: allow outer protocol 47 (GRE) on underlay family + inner IPv4 traffic.
         if [[ $IP_VER == 6 ]]; then
             ipt6_ensure filter INPUT  -p icmpv6 -j ACCEPT
+            ipt6_ensure filter OUTPUT -p icmpv6 -j ACCEPT
             ipt6_ensure filter INPUT  -p 47 -s "$REMOTE_IP" -j ACCEPT
             ipt6_ensure filter OUTPUT -p 47 -d "$REMOTE_IP" -j ACCEPT
         else
+            ipt_ensure filter INPUT  -p icmp -s "$REMOTE_IP" -j ACCEPT
             ipt_ensure filter INPUT  -p 47 -s "$REMOTE_IP" -j ACCEPT
             ipt_ensure filter OUTPUT -p 47 -d "$REMOTE_IP" -j ACCEPT
         fi
         ipt_ensure filter INPUT   -i "$IFACE" -j ACCEPT
+        ipt_ensure filter OUTPUT  -o "$IFACE" -j ACCEPT
         ipt_ensure filter FORWARD -i "$IFACE" -j ACCEPT
         ipt_ensure filter FORWARD -o "$IFACE" -j ACCEPT
 
@@ -912,32 +1084,77 @@ case "$1" in
                 modprobe ip6_tunnel 2>/dev/null
                 modprobe ip6_gre 2>/dev/null
             fi
-            ip link del "$IFACE" 2>/dev/null
+            # Remove BOTH gretun1 and gretap1 so switching between GRE and GRETAP
+            # never leaves an old interface stealing protocol-47 packets or SELF_IP.
+            ip link del gretun1 2>/dev/null
+            ip link del gretap1 2>/dev/null
+            [[ -n $IFACE ]] && ip link del "$IFACE" 2>/dev/null
+
+            # Detect physical egress interface & handle 1:1 NAT cloud VPSes where LOCAL_IP
+            # is not assigned directly to any NIC on the box.
+            phys_if=""
+            phys_src=""
+            bind_local="$LOCAL_IP"
             if [[ $IP_VER == 6 ]]; then
+                phys_if=$(ip -6 route get "$REMOTE_IP" 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n1)
+                phys_src=$(ip -6 route get "$REMOTE_IP" 2>/dev/null | sed -n 's/.* src \([0-9A-Fa-f:]*\).*/\1/p' | head -n1)
+                if [[ -n $phys_src && $phys_src != fe80:* ]] && ! ip -6 addr show 2>/dev/null | grep -qi "inet6 ${LOCAL_IP}/"; then
+                    echo "WARN: LOCAL_IP $LOCAL_IP is not assigned on this host (1:1 NAT?); using outbound src $phys_src for tunnel local endpoint." >&2
+                    bind_local="$phys_src"
+                fi
                 case $LINK_TYPE in gre) kind=ip6gre ;; *) kind=ip6gretap ;; esac
                 # encaplimit none strips the IPv6 DSTOPS extension header so Next Header
                 # is directly 47 (GRE) - critical for ip6tables matching and ISP firewalls.
-                if ! ip -6 link add "$IFACE" type "$kind" local "$LOCAL_IP" remote "$REMOTE_IP" hoplimit 255 encaplimit none 2>/dev/null; then
-                    if ! ip -6 link add "$IFACE" type "$kind" local "$LOCAL_IP" remote "$REMOTE_IP" hoplimit 255; then
-                        echo "ERROR: cannot create $IFACE (type $kind). Possible causes: IPv6 GRE support (ip6_gre/ip6_tunnel) is missing on this VPS/kernel," >&2
-                        echo "       LOCAL_IP $LOCAL_IP is not an address of this host, or another $kind tunnel with the same local/remote pair already exists." >&2
-                        exit 1
-                    fi
+                created=0
+                if [[ -n $phys_if ]] && ip -6 link add "$IFACE" type "$kind" local "$bind_local" remote "$REMOTE_IP" dev "$phys_if" hoplimit 255 encaplimit none 2>/dev/null; then
+                    created=1
+                elif ip -6 link add "$IFACE" type "$kind" local "$bind_local" remote "$REMOTE_IP" hoplimit 255 encaplimit none 2>/dev/null; then
+                    created=1
+                elif ip -6 link add "$IFACE" type "$kind" local "$bind_local" remote "$REMOTE_IP" hoplimit 255 2>/dev/null; then
+                    created=1
+                    echo "WARN: kernel rejected 'encaplimit none'; IPv6 DSTOPS header (60) may break strict -p 47 firewall rules." >&2
+                fi
+                if (( created == 0 )); then
+                    echo "ERROR: cannot create $IFACE (type $kind). Possible causes: IPv6 GRE support (ip6_gre/ip6_tunnel) is missing on this VPS/kernel," >&2
+                    echo "       LOCAL_IP $bind_local is not an address of this host, or another $kind tunnel with the same local/remote pair already exists." >&2
+                    exit 1
                 fi
             else
+                phys_if=$(ip -4 route get "$REMOTE_IP" 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n1)
+                phys_src=$(ip -4 route get "$REMOTE_IP" 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n1)
+                if [[ -n $phys_src ]] && ! ip -4 addr show 2>/dev/null | grep -q "inet ${LOCAL_IP}/"; then
+                    echo "WARN: LOCAL_IP $LOCAL_IP is not assigned on this host (1:1 NAT?); using outbound src $phys_src for tunnel local endpoint." >&2
+                    bind_local="$phys_src"
+                fi
                 case $LINK_TYPE in gre) kind=gre ;; *) kind=gretap ;; esac
-                if ! ip link add "$IFACE" type "$kind" local "$LOCAL_IP" remote "$REMOTE_IP" ttl 255; then
+                created=0
+                if [[ -n $phys_if ]] && ip link add "$IFACE" type "$kind" local "$bind_local" remote "$REMOTE_IP" dev "$phys_if" ttl 255 2>/dev/null; then
+                    created=1
+                elif ip link add "$IFACE" type "$kind" local "$bind_local" remote "$REMOTE_IP" ttl 255 2>/dev/null; then
+                    created=1
+                fi
+                if (( created == 0 )); then
                     echo "ERROR: cannot create $IFACE (type $kind). Possible causes: GRE support (ip_gre) is missing on this VPS/kernel," >&2
-                    echo "       LOCAL_IP $LOCAL_IP is not an address of this host, or another $kind tunnel with the same local/remote pair already exists." >&2
+                    echo "       LOCAL_IP $bind_local is not an address of this host, or another $kind tunnel with the same local/remote pair already exists." >&2
                     exit 1
                 fi
             fi
             ip addr add "$SELF_IP/$PFX" dev "$IFACE" || exit 1
-            ip link set "$IFACE" mtu "$MTU_VAL" up || exit 1
-            # Linux uses max(all.rp_filter, iface.rp_filter) - both must be 0.
+            if [[ $LINK_TYPE == gretap ]]; then
+                ip link set "$IFACE" arp on multicast on mtu "$MTU_VAL" up || exit 1
+                sysctl -qw "net.ipv4.conf.$IFACE.arp_ignore=0" 2>/dev/null
+                sysctl -qw "net.ipv4.conf.$IFACE.arp_announce=0" 2>/dev/null
+            else
+                ip link set "$IFACE" mtu "$MTU_VAL" up || exit 1
+            fi
+            # Pin exact /32 route over $IFACE so overlapping DC/VPN/Docker 10.x routes cannot hijack it.
+            ip route replace "$PEER_IP/32" dev "$IFACE" src "$SELF_IP" 2>/dev/null
+            # Linux uses max(all.rp_filter, iface.rp_filter) - clear all, default, $IFACE, AND physical egress NIC.
+            sysctl -qw "net.ipv4.ip_forward=1" 2>/dev/null
             sysctl -qw "net.ipv4.conf.all.rp_filter=0" 2>/dev/null
             sysctl -qw "net.ipv4.conf.default.rp_filter=0" 2>/dev/null
             sysctl -qw "net.ipv4.conf.$IFACE.rp_filter=0" 2>/dev/null
+            [[ -n $phys_if ]] && sysctl -qw "net.ipv4.conf.$phys_if.rp_filter=0" 2>/dev/null
         fi
         apply_rules
         ;;
@@ -947,6 +1164,8 @@ case "$1" in
         ;;
     down)
         purge_rules
+        ip link del gretun1 2>/dev/null
+        ip link del gretap1 2>/dev/null
         [[ -n $IFACE ]] && ip link del "$IFACE" 2>/dev/null
         exit 0
         ;;
@@ -970,7 +1189,7 @@ case "$1" in
             for _ in $(seq 1 15); do has_direct_self_ip && break; sleep 1; done
         fi
         if [[ $ROLE == kharej ]]; then
-            local tries=10
+            tries=10
             [[ $LINK_TYPE == direct ]] && tries=3
             for _ in $(seq 1 "$tries"); do
                 if [[ $PEER_IP == *:* ]]; then
@@ -1168,8 +1387,20 @@ fetch_core_binary() { # [force]
         *) err "Unsupported architecture: $(uname -m)"; return 1 ;;
     esac
     case $CORE in
-        frp) url="https://github.com/fatedier/frp/releases/download/v${FRP_VERSION}/frp_${FRP_VERSION}_linux_${arch}.tar.gz" ;;
-        *)   url="https://github.com/Musixal/Backhaul/releases/latest/download/backhaul_linux_${arch}.tar.gz" ;;
+        frp)
+            if [[ $arch == amd64 ]]; then
+                url="$FRP_AMD64_URL"
+            else
+                url="$FRP_ARM64_URL"
+            fi
+            ;;
+        *)
+            if [[ $arch == amd64 ]]; then
+                url="$BACKHAUL_AMD64_URL"
+            else
+                url="$BACKHAUL_ARM64_URL"
+            fi
+            ;;
     esac
 
     tmp=$(mktemp) || return 1
@@ -1265,14 +1496,26 @@ choose_link() {
 }
 
 choose_ipset() {
-    local c i
+    local c i custom_opt
     echo
     info "Local tunnel IP pair - used by the core to connect server <-> client and to carry the tunnel traffic:"
     for i in "${!IPSET_IR[@]}"; do
         printf '   %d) Iran %-14s <->  Kharej %-14s (/%s)\n' $((i + 1)) "${IPSET_IR[i]}" "${IPSET_KH[i]}" "${IPSET_PFX[i]}"
     done
-    MENU_MAX=${#IPSET_IR[@]}
+    custom_opt=$(( ${#IPSET_IR[@]} + 1 ))
+    printf '   %d) Custom IPv4 pair (use if 10.0.0.0/8 conflicts with your datacenter/VPN)\n' "$custom_opt"
+    MENU_MAX=$custom_opt
     ask_valid c "Select IP pair (must be the same on both servers)" "1" valid_menu "Enter a number from 1 to $MENU_MAX."
+    if (( 10#$c == custom_opt )); then
+        ask_valid TUN_IR_IP "Enter Iran local tunnel IPv4" "172.16.1.1" valid_ipv4 "Not a valid IPv4 address."
+        ask_valid TUN_KH_IP "Enter Kharej local tunnel IPv4" "172.16.1.2" valid_ipv4 "Not a valid IPv4 address."
+        ask_valid PFX "Enter prefix length (e.g. 30)" "30" valid_pfx4 "Prefix must be 8-30."
+        if [[ $TUN_IR_IP == "$TUN_KH_IP" ]]; then
+            err "Iran and Kharej tunnel IPs cannot be identical."
+            return 1
+        fi
+        return 0
+    fi
     c=$((10#$c - 1))
     TUN_IR_IP=${IPSET_IR[c]}
     TUN_KH_IP=${IPSET_KH[c]}
@@ -1285,10 +1528,10 @@ choose_proto() {
     info "$CORE_NAME protocol (must be the same on both servers):"
     if [[ $CORE == frp ]]; then
         for i in "${!FRP_PROTOS[@]}"; do
-            printf '   %d) %-10s %s\n' $((i + 1)) "${FRP_PROTOS[i]}" "${FRP_PROTO_DESCS[i]}"
+            printf '   %2d) %-13s %s\n' $((i + 1)) "${FRP_PROTOS[i]}" "${FRP_PROTO_DESCS[i]}"
         done
         MENU_MAX=${#FRP_PROTOS[@]}
-        ask_valid c "Select protocol" "1" valid_menu "Enter a number from 1 to $MENU_MAX."
+        ask_valid c "Select protocol" "7" valid_menu "Enter a number from 1 to $MENU_MAX."
         PROTO=${FRP_PROTOS[$((10#$c - 1))]}
     else
         for i in "${!BACKHAUL_PROTOS[@]}"; do
@@ -1311,6 +1554,57 @@ choose_profile() {
     ask_valid c "Select profile" "2" valid_menu "Enter a number from 1 to $MENU_MAX."
     PROFILE=${PROFILES[$((10#$c - 1))]}
     set_profile_vars
+}
+
+configure_frp_antidpi() {
+    OBFS_KEY=""
+    WS_PATH="/ws"
+    WS_HOST=""
+    TLS_SNI=""
+    KCP_MODE="fast"
+    TLS_FRAG_MIN=24
+    TLS_FRAG_MAX=64
+    TLS_FRAG_DELAY=8
+    STEALTH_PAD_MAX=64
+
+    [[ $CORE == frp ]] || return 0
+
+    if frp_uses_obfs_key; then
+        echo
+        ask_valid OBFS_KEY "Anti-DPI obfsKey (must match both sides; Enter = reuse token)" "$TOKEN" valid_token "1-64 chars from: A-Z a-z 0-9 . _ ~ @ % + = -"
+    fi
+
+    if [[ $PROTO == wss-stealth ]]; then
+        ask_valid WS_PATH "WebSocket camouflage path (must match both sides, starts with /)" "/ws" valid_ws_path "Must start with / and contain only A-Z a-z 0-9 . _ ~ / -"
+        if [[ $ROLE == kharej ]]; then
+            ask_valid WS_HOST "Custom HTTP Host header for wss-stealth (optional, Enter = auto)" "" valid_opt_host "Hostname chars only: A-Z a-z 0-9 . -"
+        fi
+    fi
+
+    if [[ $ROLE == kharej ]] && { frp_uses_tls_frag || [[ $PROTO == quic-h3 || $PROTO == quic-h3-obfs ]]; }; then
+        ask_valid TLS_SNI "Custom TLS SNI / serverName (optional, e.g. www.cloudflare.com)" "" valid_opt_host "Hostname chars only: A-Z a-z 0-9 . -"
+    fi
+
+    if frp_uses_kcp; then
+        local kc def_k="1"
+        case $PROFILE in
+            gaming|turbo) def_k="2" ;;
+            balance)      def_k="3" ;;
+            *)            def_k="1" ;;
+        esac
+        echo
+        info "KCP latency/throughput mode (same on both sides):"
+        echo "   1) fast     - interval=10ms, ackNoDelay=true, win=2048 (recommended)"
+        echo "   2) turbo    - interval=5ms,  ackNoDelay=true, win=4096 (lowest latency / burst)"
+        echo "   3) balanced - interval=20ms, ackNoDelay=false, win=1024 (lower CPU)"
+        MENU_MAX=3
+        ask_valid kc "Select KCP mode" "$def_k" valid_menu "Enter 1, 2, or 3."
+        case $((10#$kc)) in
+            2) KCP_MODE="turbo" ;;
+            3) KCP_MODE="balanced" ;;
+            *) KCP_MODE="fast" ;;
+        esac
+    fi
 }
 
 prompt_ports() { # entered on Iran for Backhaul; on BOTH sides for FRP
@@ -1369,6 +1663,13 @@ print_summary() {
         echo "  Control   : $TUN_IR_IP:$CTRL_PORT (inside the tunnel)"
     fi
     echo "  Token     : $TOKEN"
+    if [[ $CORE == frp ]]; then
+        frp_uses_obfs_key && echo "  ObfsKey   : ${OBFS_KEY:-$TOKEN}"
+        [[ $PROTO == wss-stealth ]] && echo "  WS path   : ${WS_PATH:-/ws}${WS_HOST:+   host: $WS_HOST}"
+        [[ -n ${TLS_SNI:-} ]] && echo "  TLS SNI   : $TLS_SNI"
+        frp_uses_kcp && echo "  KCP mode  : ${KCP_MODE:-fast}"
+        frp_uses_dedicated_tcp_port && [[ $ROLE == iran && -n ${FRP_AUX_PORT:-} ]] && echo "  Aux port  : $FRP_AUX_PORT (internal unused frps bindPort, not exposed)"
+    fi
     if [[ -n ${PORTS:-} ]]; then
         if [[ $ROLE == iran ]]; then
             echo "  Fwd bind  : $(bracket_addr "${FWD_BIND_IP:-0.0.0.0}") (dual-stack IPv4+IPv6: $([[ ${FWD_BIND_IP:-} == "::" ]] && echo yes || echo IPv4-only))"
@@ -1399,7 +1700,7 @@ setup_tunnel() { # iran | kharej
     set_link_vars
     set_core_vars
     if [[ $LINK_TYPE != direct ]]; then
-        choose_ipset
+        choose_ipset || return 1
     else
         TUN_IR_IP=""
         TUN_KH_IP=""
@@ -1450,6 +1751,8 @@ setup_tunnel() { # iran | kharej
     ask_valid TOKEN "Tunnel secret token (must be identical on both sides)" "123456" valid_token "1-64 chars from: A-Z a-z 0-9 . _ ~ @ % + = -"
     [[ $TOKEN == "123456" ]] && warn "Using the default token. The control port is only reachable inside the tunnel (or directly, in Direct mode), but a custom token is better."
 
+    configure_frp_antidpi
+
     ACCEPT_UDP=0
     PORTS=""
     if [[ $CORE == frp ]]; then
@@ -1470,6 +1773,8 @@ setup_tunnel() { # iran | kharej
         prompt_ports
         PORTS="${PORT_MAP[*]}"
     fi
+    FRP_AUX_PORT=""
+    ensure_frp_aux_port
     print_summary
     ask_yn "Apply this configuration now?" y || { warn "Aborted - nothing was changed."; return 1; }
 
@@ -1514,6 +1819,11 @@ setup_tunnel() { # iran | kharej
         echo "  underlay: IPv$IP_VER | core: $CORE | link type: $LINK_TYPE | IP pair: $TUN_IR_IP / $TUN_KH_IP | protocol: $PROTO | profile: $PROFILE | control port: $CTRL_PORT | token: $TOKEN"
     fi
     if [[ $CORE == frp ]]; then
+        if frp_uses_obfs_key; then
+            echo "  obfsKey: ${OBFS_KEY:-$TOKEN}$([[ $PROTO == wss-stealth ]] && echo " | wsPath: ${WS_PATH:-/ws}")$(frp_uses_kcp && echo " | kcpMode: ${KCP_MODE:-fast}")"
+        elif frp_uses_kcp; then
+            echo "  kcpMode: ${KCP_MODE:-fast}"
+        fi
         info "FRP needs its port list entered on BOTH servers (Iran for the allow-list, Kharej for the actual proxies) - unlike Backhaul, which only needs it on Iran."
     else
         info "The forwarded port list is only ever entered on the IRAN server - Kharej does not need it."
@@ -1570,7 +1880,7 @@ verify_setup() { # start_ts
         elif grep -q "EOF" <<< "$log"; then
             echo "    -> 'EOF': TCP connects but the other end hangs up at once. Most common causes:"
             echo "       a) another program owns port $CTRL_PORT on the Iran server (Diagnose on Iran shows it)"
-            echo "       b) token, profile, or protocol differ between the two servers"
+            echo "       b) token, obfsKey, wsPath, profile, or protocol differ between the two servers"
             echo "       c) the two servers run different binaries/versions (menu option 7)"
         elif grep -qiE "timeout|timed out" <<< "$log"; then
             echo "    -> timeouts: packets get lost inside the tunnel (MTU / GRE filtering, or a blocked path in Direct mode). Run Diagnose."
@@ -1612,6 +1922,10 @@ show_status() {
         echo "  Tunnel IPs : $SELF_IP <-> $PEER_IP (/$PFX)"
     fi
     echo "  Core       : $CORE_NAME   protocol: $PROTO   profile: $PROFILE_LABEL"
+    if [[ $CORE == frp ]]; then
+        frp_uses_obfs_key && echo "  Anti-DPI   : obfsKey set$([[ $PROTO == wss-stealth ]] && echo ", wsPath=${WS_PATH:-/ws}")$(frp_uses_kcp && echo ", kcpMode=${KCP_MODE:-fast}")"
+        [[ -n ${TLS_SNI:-} ]] && echo "  TLS SNI    : $TLS_SNI"
+    fi
     if [[ $LINK_TYPE == direct ]]; then
         echo "  Control    : $(bracket_addr "$TUN_IR_IP"):$CTRL_PORT   (direct mode: no MTU/MSS clamp applied)"
     else
@@ -1708,6 +2022,29 @@ diagnose() {
         if ! ip -d link show "$IFACE" 2>/dev/null | grep -q "remote $REMOTE_IP"; then
             res warn "$IFACE does not point at remote $REMOTE_IP (wrong peer IP, or the link type differs from the other server)"
         fi
+        # Check exact route to PEER_IP (catches overlapping DC/VPN/Docker 10.x routes)
+        local rt_dev phys_if phys_rp all_rp rx_pkts tx_pkts neigh_line
+        rt_dev=$(ip -4 route get "$PEER_IP" 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n1)
+        if [[ $rt_dev == "$IFACE" ]]; then
+            res ok "route to $PEER_IP goes through $IFACE"
+        else
+            res bad "route to $PEER_IP goes through '${rt_dev:-none}' instead of $IFACE (overlapping subnet! Restart service or choose 172.16.1.1/2)"
+        fi
+        # Check rp_filter on both all and physical egress NIC
+        if [[ $IP_VER == 6 ]]; then
+            phys_if=$(ip -6 route get "$REMOTE_IP" 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n1)
+            ip -6 addr show 2>/dev/null | grep -qi "inet6 ${LOCAL_IP}/" || res warn "LOCAL_IP $LOCAL_IP is not directly on this host (1:1 NAT?)"
+        else
+            phys_if=$(ip -4 route get "$REMOTE_IP" 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n1)
+            ip -4 addr show 2>/dev/null | grep -q "inet ${LOCAL_IP}/" || res warn "LOCAL_IP $LOCAL_IP is not directly on this host (1:1 NAT?)"
+        fi
+        all_rp=$(cat /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || echo "?")
+        phys_rp=$([[ -n $phys_if ]] && cat "/proc/sys/net/ipv4/conf/$phys_if/rp_filter" 2>/dev/null || echo "?")
+        if [[ $all_rp == 0 && ( -z $phys_if || $phys_rp == 0 ) ]]; then
+            res ok "rp_filter disabled (all=$all_rp, ${phys_if:-nic}=$phys_rp)"
+        else
+            res warn "rp_filter is active (all=$all_rp, ${phys_if:-nic}=$phys_rp) - run menu 6 to reload (max(all,nic) must be 0)"
+        fi
         if ping_peer "$PEER_IP" -c 2 -W 2 >/dev/null 2>&1; then
             res ok "ping $PEER_IP works"
             local sz best=0
@@ -1723,7 +2060,20 @@ diagnose() {
                 res bad "even 1000-byte DF pings are lost: MTU black hole or GRE filtering for larger packets"
             fi
         else
-            res bad "ping $PEER_IP fails: GRE between $LOCAL_IP and $REMOTE_IP is blocked, the peer is not running, or link type / IP pair differ between the servers"
+            rx_pkts=$(cat "/sys/class/net/$IFACE/statistics/rx_packets" 2>/dev/null || echo "?")
+            tx_pkts=$(cat "/sys/class/net/$IFACE/statistics/tx_packets" 2>/dev/null || echo "?")
+            res bad "ping $PEER_IP fails (counters: tx_packets=$tx_pkts rx_packets=$rx_pkts)"
+            if [[ $LINK_TYPE == gretap ]]; then
+                neigh_line=$(ip -4 neigh show "$PEER_IP" dev "$IFACE" 2>/dev/null | head -n1)
+                echo "      gretap ARP state: ${neigh_line:-no entry}"
+            fi
+            if [[ $tx_pkts =~ ^[0-9]+$ && $rx_pkts =~ ^[0-9]+$ ]] && (( tx_pkts > 0 && rx_pkts == 0 )); then
+                echo "      -> Packets leave $IFACE but 0 packets come back! Most common causes:"
+                echo "         a) ISP / datacenter / cloud security-group blocks IP protocol 47 (GRE)"
+                echo "         b) Peer server link type differs (e.g. one side 'gre', other side 'gretap')"
+                echo "         c) Peer server has wrong REMOTE_IP or is behind 1:1 NAT with mismatched public IP"
+                echo "         d) If protocol 47 is blocked upstream, re-run Setup with link type 'direct' + FRP stealth/wss-stealth/obfs-kcp/tls-frag!"
+            fi
         fi
     else
         res bad "$IFACE missing or has no $SELF_IP"
@@ -1787,7 +2137,7 @@ diagnose() {
             timeout 3 bash -c "exec 3<>/dev/tcp/$PEER_IP/$CTRL_PORT" 2>/dev/null
             rc=$?
             case $rc in
-                0)   res warn "TCP connect to $(bracket_addr "$PEER_IP"):$CTRL_PORT works but no tunnel is established -> the program there hangs up (port owner / token / protocol / profile / binary mismatch). Run Diagnose on the IRAN server." ;;
+                0)   res warn "TCP connect to $(bracket_addr "$PEER_IP"):$CTRL_PORT works but no tunnel is established -> the program there hangs up (port owner / token / obfsKey / wsPath / protocol / profile / binary mismatch). Run Diagnose on the IRAN server." ;;
                 124) res bad "TCP connect to $(bracket_addr "$PEER_IP"):$CTRL_PORT TIMED OUT (packets dropped: MTU/firewall, or a blocked path in Direct mode)" ;;
                 *)   res bad "TCP connect to $(bracket_addr "$PEER_IP"):$CTRL_PORT REFUSED: nothing listens there (Iran $CORE_NAME not running / different port)" ;;
             esac
@@ -1825,7 +2175,7 @@ diagnose() {
     echo -e "\n${CYAN}How to read common errors${NC}"
     echo "    'failed to read message length ... EOF' on the Kharej client: the TCP connection worked, then the other end"
     echo "    closed it at once. With matching tokens the thing answering is not your core server (port owner, see Iran"
-    echo "    step 4), uses another protocol/profile, or is a different build (compare sha256 in step 1 on both servers)."
+    echo "    step 4), uses another protocol/profile/obfsKey, or is a different build (compare sha256 in step 1 on both servers)."
     echo -e "${CYAN}======================================================${NC}\n"
 }
 
@@ -1844,6 +2194,7 @@ update_ports() {
     info "Current forwarded ports: ${PORTS:-none}"
     prompt_ports
     PORTS="${PORT_MAP[*]}"
+    ensure_frp_aux_port
     save_conf
     write_core_conf
     "$CTL_SH" reload
