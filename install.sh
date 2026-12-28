@@ -10,6 +10,17 @@
 #           over the public IP when Direct mode is used
 #        -> core client on Kharej -> 127.0.0.1:TARGET_PORT on the Kharej box
 #
+# Added in v6.5 (Backhaul v0.7.2-enhanced3: 7 new protocols + full option support)
+#   1. Added 7 new Backhaul transports (14 total) without touching FRP v0.61.1 or GRE/GRETAP logic:
+#      - tls, tlsmux, quic, kcp, h2, h2c, tspu (Anti-TSPU 2026: Fake TTL 3 + MultiSplit + Disorder)
+#   2. Added Backhaul protocol-specific options & TOML generation:
+#      - ws_framed (wsmux/wssmux), ws_compression = false, edge_ip, tls_sni, allow_any_source_ip
+#      - accept_udp on tcp/tls/tspu, KCP mode/crypt/FEC/MTU, QUIC keepalive/max_idle, TSPU tuning
+#      - SMUX v2 (8MB recv / 2MB stream) for tlsmux/kcp & selectable v1/v2 for legacy *mux
+#      - Auto TLS cert generation for Backhaul wss/wssmux/tls/tlsmux/tspu/quic/h2
+#   3. Fixed Backhaul control-port handling for quic/kcp (UDP-only) and udp (TCP control + UDP data)
+#      in ctrl_conflicts(), ctrl_ok(), Direct-mode firewall rules, and Kharej diagnose().
+#
 # Fixed in v6.4 (GRE / GRETAP 10.0.0.1 <-> 10.0.0.2 connectivity fixes)
 #   1. Fixed fatal bash bug `local tries=10` used outside a function in gretap-ctl.sh `prestart`.
 #   2. Fixed missing `filter OUTPUT -o $IFACE -j ACCEPT` (strict OUTPUT firewalls dropped GRE/GRETAP replies)
@@ -69,7 +80,7 @@
 #      when entering FRP ports on Kharej.
 # ==============================================================================
 
-VERSION="6.4"
+VERSION="6.5"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -123,20 +134,27 @@ IPSET_PFX=("30"       "27"            "30")
 # tunnel cores
 CORES=(backhaul frp)
 CORE_DESCS=(
-    "Backhaul - lean reverse tunnel, fewest moving parts (recommended)"
+    "Backhaul (v0.7.2-enhanced3) - 14 protocols incl. tls/tlsmux/quic/kcp/h2/h2c/tspu (recommended)"
     "FRP v$FRP_VERSION (anti-DPI) - fast reverse proxy + tls-frag/stealth/wss-stealth/obfs-kcp/quic-h3"
 )
 
-# Backhaul transports
-BACKHAUL_PROTOS=(tcp tcpmux udp ws wsmux wss wssmux)
+# Backhaul transports (v0.7.2-enhanced3: 7 legacy + 7 new)
+BACKHAUL_PROTOS=(tcp tcpmux udp ws wsmux wss wssmux tls tlsmux quic kcp h2 h2c tspu)
 BACKHAUL_PROTO_DESCS=(
     "plain TCP: lowest overhead, fastest in most cases (recommended)"
     "TCP + multiplexing: many small connections over few sockets"
     "UDP transport: forwards UDP ports only (games, VoIP, DNS, WireGuard...)"
     "WebSocket over TCP"
-    "WebSocket + multiplexing"
+    "WebSocket + multiplexing (optional ws_framed for CDN/Nginx)"
     "WebSocket + TLS (a self-signed certificate is generated on the Iran server)"
-    "WebSocket + TLS + multiplexing"
+    "WebSocket + TLS + multiplexing (optional ws_framed for CDN/Nginx)"
+    "[NEW] Direct TCP + TLS 1.2/1.3 (low overhead, optional accept_udp)"
+    "[NEW] Direct TCP + TLS 1.2/1.3 + SMUX v2 multiplexing"
+    "[NEW] QUIC (TLS 1.3 over UDP, zero HoL blocking, fast)"
+    "[NEW] KCP ARQ over UDP + SMUX v2 (FEC/crypt, best for packet loss)"
+    "[NEW] HTTP/2 over TLS streaming (CDN / proxy friendly)"
+    "[NEW] HTTP/2 cleartext (behind TLS-terminating proxy)"
+    "[NEW] Anti-TSPU 2026 (TLS + Fake TTL 3 + MultiSplit + Disorder)"
 )
 
 # FRP transports (legacy + custom anti-DPI v0.61.1 transports)
@@ -283,7 +301,18 @@ valid_pfx4()      { [[ $1 =~ ^[0-9]{1,2}$ ]] && (( 10#$1 >= 8 && 10#$1 <= 30 ));
 valid_token()     { [[ $1 =~ ^[A-Za-z0-9._~@%+=-]{1,64}$ ]]; }
 valid_opt_token() { [[ -z $1 || $1 =~ ^[A-Za-z0-9._~@%+=-]{1,64}$ ]]; }
 valid_ws_path()   { [[ $1 =~ ^/[A-Za-z0-9._~/-]{0,120}$ ]]; }
-valid_opt_host()  { [[ -z $1 || $1 =~ ^[A-Za-z0-9.-]{1,120}$ ]]; }
+valid_opt_host()       { [[ -z $1 || $1 =~ ^[A-Za-z0-9.-]{1,120}$ ]]; }
+valid_opt_ip_or_host() { [[ -z $1 ]] || valid_ipv4 "$1" || valid_ipv6 "$1" || [[ $1 =~ ^[A-Za-z0-9.-]{1,120}$ ]]; }
+valid_split_pos()      { [[ $1 =~ ^[0-9A-Za-z,_-]{1,64}$ ]]; }
+valid_kcp_shards()     { [[ $1 =~ ^[0-9]{1,3}$ ]] && (( 10#$1 >= 0 && 10#$1 <= 255 )); }
+valid_kcp_mtu()        { [[ $1 =~ ^[0-9]{3,4}$ ]] && (( 10#$1 >= 576 && 10#$1 <= 1500 )); }
+valid_quic_ka()        { [[ $1 =~ ^[0-9]{1,3}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 120 )); }
+valid_quic_idle()      { [[ $1 =~ ^[0-9]{1,3}$ ]] && (( 10#$1 >= 5 && 10#$1 <= 300 )); }
+valid_tspu_ttl()       { [[ $1 =~ ^[0-9]{1,2}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 64 )); }
+valid_tspu_count()     { [[ $1 =~ ^[0-9]{1}$ ]]   && (( 10#$1 >= 0 && 10#$1 <= 5 )); }
+valid_tspu_delay()     { [[ $1 =~ ^[0-9]{1,2}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 50 )); }
+valid_bh_pool()        { [[ $1 =~ ^[0-9]{1,2}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 64 )); }
+strip_brackets()       { local s=${1//[[:space:]]/}; s=${s//\[/}; s=${s//\]/}; echo "$s"; }
 MENU_MAX=1
 valid_menu()      { [[ $1 =~ ^[0-9]{1,2}$ ]] && (( 10#$1 >= 1 && 10#$1 <= MENU_MAX )); }
 
@@ -326,8 +355,46 @@ ctrl_proto_is_udp() {
     if [[ $CORE == frp ]]; then
         [[ $PROTO == kcp || $PROTO == quic || $PROTO == obfs-kcp || $PROTO == quic-h3 || $PROTO == quic-h3-obfs ]]
     else
-        [[ $PROTO == udp ]]
+        [[ $PROTO == udp || $PROTO == quic || $PROTO == kcp ]]
     fi
+}
+
+# Backhaul transport capability helpers
+bh_is_udp_tunnel() {
+    [[ $CORE == backhaul && ( $PROTO == quic || $PROTO == kcp ) ]]
+}
+
+bh_uses_both_ctrl() {
+    # Backhaul 'udp' runs its control channel on TCP CTRL_PORT and data on UDP CTRL_PORT.
+    [[ $CORE == backhaul && $PROTO == udp ]]
+}
+
+bh_is_mux() {
+    [[ $CORE == backhaul && ( $PROTO == tcpmux || $PROTO == tlsmux || $PROTO == wsmux || $PROTO == wssmux || $PROTO == kcp ) ]]
+}
+
+bh_needs_tls_cert() {
+    [[ $CORE == backhaul && ( $PROTO == wss || $PROTO == wssmux || $PROTO == tls || $PROTO == tlsmux || $PROTO == tspu || $PROTO == quic || $PROTO == h2 ) ]]
+}
+
+bh_uses_ws() {
+    [[ $CORE == backhaul && ( $PROTO == ws || $PROTO == wss || $PROTO == wsmux || $PROTO == wssmux ) ]]
+}
+
+bh_supports_edge_ip() {
+    [[ $CORE == backhaul && ( $PROTO == ws || $PROTO == wss || $PROTO == wsmux || $PROTO == wssmux || $PROTO == h2 || $PROTO == h2c ) ]]
+}
+
+bh_supports_sni() {
+    [[ $CORE == backhaul && ( $PROTO == wss || $PROTO == wssmux || $PROTO == tls || $PROTO == tlsmux || $PROTO == tspu || $PROTO == quic || $PROTO == h2 ) ]]
+}
+
+bh_supports_accept_udp() {
+    [[ $CORE == backhaul && ( $PROTO == tcp || $PROTO == tls || $PROTO == tspu ) ]]
+}
+
+bh_supports_allow_any_ip() {
+    [[ $CORE == backhaul && ( $PROTO == tcp || $PROTO == tcpmux || $PROTO == tls || $PROTO == tlsmux || $PROTO == tspu ) ]]
 }
 
 # does this FRP protocol run its main listener on a dedicated TCP bind port
@@ -416,10 +483,10 @@ listener_conflicts() { # proto port [any|bind]
 }
 
 # conflicts on the control port, depending on the chosen core/protocol.
-# Note: FRP always opens TCP bindPort even when UDP bind ports are used.
+# Note: FRP UDP modes and Backhaul 'udp' both use TCP + UDP on CTRL_PORT.
 ctrl_conflicts() {
     {
-        if [[ $CORE == frp ]] && ctrl_proto_is_udp; then
+        if { [[ $CORE == frp ]] && ctrl_proto_is_udp; } || bh_uses_both_ctrl; then
             listener_conflicts tcp "$CTRL_PORT" bind | sed 's/^/tcp: /'
             listener_conflicts udp "$CTRL_PORT" bind | sed 's/^/udp: /'
         elif ctrl_proto_is_udp; then
@@ -621,6 +688,24 @@ save_conf() {
         printf 'FRP_HB_TIMEOUT=%q\n'  "${FRP_HB_TIMEOUT:-90}"
         printf 'FRP_POOL_COUNT=%q\n'  "${FRP_POOL_COUNT:-8}"
         printf 'FRP_TCP_MUX=%q\n'     "${FRP_TCP_MUX:-false}"
+        printf 'BH_WS_FRAMED=%q\n'         "${BH_WS_FRAMED:-0}"
+        printf 'BH_EDGE_IP=%q\n'           "${BH_EDGE_IP:-}"
+        printf 'BH_ALLOW_ANY_IP=%q\n'      "${BH_ALLOW_ANY_IP:-0}"
+        printf 'BH_MUX_VERSION=%q\n'       "${BH_MUX_VERSION:-}"
+        printf 'BH_CONN_POOL=%q\n'         "${BH_CONN_POOL:-}"
+        printf 'BH_KCP_CRYPT=%q\n'         "${BH_KCP_CRYPT:-aes-128}"
+        printf 'BH_KCP_DATA_SHARDS=%q\n'   "${BH_KCP_DATA_SHARDS:-0}"
+        printf 'BH_KCP_PARITY_SHARDS=%q\n' "${BH_KCP_PARITY_SHARDS:-0}"
+        printf 'BH_KCP_MTU=%q\n'           "${BH_KCP_MTU:-1350}"
+        printf 'BH_QUIC_KEEPALIVE=%q\n'    "${BH_QUIC_KEEPALIVE:-10}"
+        printf 'BH_QUIC_MAX_IDLE=%q\n'     "${BH_QUIC_MAX_IDLE:-30}"
+        printf 'TSPU_FAKE_TTL=%q\n'        "${TSPU_FAKE_TTL:-3}"
+        printf 'TSPU_FAKE_SNI=%q\n'        "${TSPU_FAKE_SNI:-www.google.com}"
+        printf 'TSPU_FAKE_COUNT=%q\n'      "${TSPU_FAKE_COUNT:-1}"
+        printf 'TSPU_MULTISPLIT=%q\n'      "${TSPU_MULTISPLIT:-1}"
+        printf 'TSPU_DISORDER=%q\n'        "${TSPU_DISORDER:-1}"
+        printf 'TSPU_SPLIT_POS=%q\n'       "${TSPU_SPLIT_POS:-1,5,midsni}"
+        printf 'TSPU_DISORDER_DELAY_MS=%q\n' "${TSPU_DISORDER_DELAY_MS:-2}"
     } > "$CONF_FILE"
 }
 
@@ -650,6 +735,29 @@ load_conf() {
     TLS_FRAG_MAX=${TLS_FRAG_MAX:-64}
     TLS_FRAG_DELAY=${TLS_FRAG_DELAY:-8}
     STEALTH_PAD_MAX=${STEALTH_PAD_MAX:-64}
+    BH_WS_FRAMED=${BH_WS_FRAMED:-0}
+    BH_EDGE_IP=${BH_EDGE_IP:-}
+    BH_ALLOW_ANY_IP=${BH_ALLOW_ANY_IP:-0}
+    if [[ -z ${BH_MUX_VERSION:-} ]]; then
+        case $PROTO in
+            tlsmux|kcp) BH_MUX_VERSION=2 ;;
+            *)          BH_MUX_VERSION=1 ;;
+        esac
+    fi
+    BH_CONN_POOL=${BH_CONN_POOL:-}
+    BH_KCP_CRYPT=${BH_KCP_CRYPT:-aes-128}
+    BH_KCP_DATA_SHARDS=${BH_KCP_DATA_SHARDS:-0}
+    BH_KCP_PARITY_SHARDS=${BH_KCP_PARITY_SHARDS:-0}
+    BH_KCP_MTU=${BH_KCP_MTU:-1350}
+    BH_QUIC_KEEPALIVE=${BH_QUIC_KEEPALIVE:-10}
+    BH_QUIC_MAX_IDLE=${BH_QUIC_MAX_IDLE:-30}
+    TSPU_FAKE_TTL=${TSPU_FAKE_TTL:-3}
+    TSPU_FAKE_SNI=${TSPU_FAKE_SNI:-www.google.com}
+    TSPU_FAKE_COUNT=${TSPU_FAKE_COUNT:-1}
+    TSPU_MULTISPLIT=${TSPU_MULTISPLIT:-1}
+    TSPU_DISORDER=${TSPU_DISORDER:-1}
+    TSPU_SPLIT_POS=${TSPU_SPLIT_POS:-1,5,midsni}
+    TSPU_DISORDER_DELAY_MS=${TSPU_DISORDER_DELAY_MS:-2}
     LOCAL_IP=$(canon_ip "${LOCAL_IP:-}")
     REMOTE_IP=$(canon_ip "${REMOTE_IP:-}")
     TUN_IR_IP=$(canon_ip "$TUN_IR_IP")
@@ -666,14 +774,31 @@ load_conf() {
 # core configuration files (always regenerated from tunnel.conf)
 # ------------------------------------------------------------------------------
 write_backhaul_conf() {
-    local m pub tgt fwd_br
+    local m pub tgt fwd_br mux_ver mux_recv mux_stream eff_pool
     fwd_br=$(bracket_addr "${FWD_BIND_IP:-0.0.0.0}")
+    mux_ver=${BH_MUX_VERSION:-2}
+    if [[ $PROTO == tlsmux || $PROTO == kcp ]]; then
+        mux_ver=2
+    fi
+    # Never pair SMUX v2 with a tiny 64KB stream window (causes throughput bottleneck).
+    if [[ $mux_ver == 2 ]]; then
+        mux_recv=8388608
+        mux_stream=2097152
+    else
+        mux_recv=$MUX_RECVBUF
+        mux_stream=$MUX_STREAMBUF
+    fi
+    eff_pool=${BH_CONN_POOL:-$POOL_COUNT}
+    if [[ -z ${BH_CONN_POOL:-} ]] && bh_is_udp_tunnel; then
+        eff_pool=2
+    fi
     {
         if [[ $ROLE == iran ]]; then
             echo "[server]"
             echo "bind_addr = \"$(bracket_addr "$TUN_IR_IP"):$CTRL_PORT\""
             echo "transport = \"$PROTO\""
-            if [[ ${ACCEPT_UDP:-0} == 1 && $PROTO == tcp ]]; then echo "accept_udp = true"; fi
+            if [[ ${ACCEPT_UDP:-0} == 1 ]] && bh_supports_accept_udp; then echo "accept_udp = true"; fi
+            if [[ ${BH_ALLOW_ANY_IP:-0} == 1 ]] && bh_supports_allow_any_ip; then echo "allow_any_source_ip = true"; fi
             echo "token = \"$TOKEN\""
             echo "keepalive_period = $KEEPALIVE"
             echo "nodelay = true"
@@ -681,21 +806,34 @@ write_backhaul_conf() {
             echo "channel_size = $CHANNEL_SIZE"
             echo "sniffer = false"
             echo "log_level = \"info\""
-            case $PROTO in
-                *mux)
-                    echo "mux_con = $MUX_CON"
-                    echo "mux_version = 1"
-                    echo "mux_framesize = $MUX_FRAMESIZE"
-                    echo "mux_recievebuffer = $MUX_RECVBUF"
-                    echo "mux_streambuffer = $MUX_STREAMBUF"
-                    ;;
-            esac
-            case $PROTO in
-                wss|wssmux)
-                    echo "tls_cert = \"$TLS_CERT\""
-                    echo "tls_key = \"$TLS_KEY\""
-                    ;;
-            esac
+            if bh_is_mux; then
+                echo "mux_con = $MUX_CON"
+                echo "mux_version = $mux_ver"
+                echo "mux_framesize = $MUX_FRAMESIZE"
+                echo "mux_recievebuffer = $mux_recv"
+                echo "mux_streambuffer = $mux_stream"
+            fi
+            if bh_uses_ws; then
+                echo "ws_compression = false"
+                if [[ $PROTO == wsmux || $PROTO == wssmux ]]; then
+                    if [[ ${BH_WS_FRAMED:-0} == 1 ]]; then echo "ws_framed = true"; else echo "ws_framed = false"; fi
+                fi
+            fi
+            if [[ $PROTO == kcp ]]; then
+                echo "kcp_mode = \"${KCP_MODE:-fast}\""
+                echo "kcp_crypt = \"${BH_KCP_CRYPT:-aes-128}\""
+                echo "kcp_data_shards = ${BH_KCP_DATA_SHARDS:-0}"
+                echo "kcp_parity_shards = ${BH_KCP_PARITY_SHARDS:-0}"
+                echo "kcp_mtu = ${BH_KCP_MTU:-1350}"
+            fi
+            if [[ $PROTO == quic ]]; then
+                echo "quic_keepalive = ${BH_QUIC_KEEPALIVE:-10}"
+                echo "quic_max_idle = ${BH_QUIC_MAX_IDLE:-30}"
+            fi
+            if bh_needs_tls_cert; then
+                echo "tls_cert = \"$TLS_CERT\""
+                echo "tls_key = \"$TLS_KEY\""
+            fi
             echo "ports = ["
             for m in $PORTS; do
                 pub=${m%%=*}
@@ -711,7 +849,7 @@ write_backhaul_conf() {
             echo "remote_addr = \"$(bracket_addr "$TUN_IR_IP"):$CTRL_PORT\""
             echo "transport = \"$PROTO\""
             echo "token = \"$TOKEN\""
-            echo "connection_pool = $POOL_COUNT"
+            echo "connection_pool = $eff_pool"
             echo "aggressive_pool = $AGGRESSIVE_POOL"
             echo "keepalive_period = $KEEPALIVE"
             echo "dial_timeout = $DIAL_TIMEOUT"
@@ -719,14 +857,44 @@ write_backhaul_conf() {
             echo "nodelay = true"
             echo "sniffer = false"
             echo "log_level = \"info\""
-            case $PROTO in
-                *mux)
-                    echo "mux_version = 1"
-                    echo "mux_framesize = $MUX_FRAMESIZE"
-                    echo "mux_recievebuffer = $MUX_RECVBUF"
-                    echo "mux_streambuffer = $MUX_STREAMBUF"
-                    ;;
-            esac
+            if bh_is_mux; then
+                echo "mux_version = $mux_ver"
+                echo "mux_framesize = $MUX_FRAMESIZE"
+                echo "mux_recievebuffer = $mux_recv"
+                echo "mux_streambuffer = $mux_stream"
+            fi
+            if bh_uses_ws; then
+                echo "ws_compression = false"
+                if [[ $PROTO == wsmux || $PROTO == wssmux ]]; then
+                    if [[ ${BH_WS_FRAMED:-0} == 1 ]]; then echo "ws_framed = true"; else echo "ws_framed = false"; fi
+                fi
+            fi
+            if bh_supports_edge_ip && [[ -n ${BH_EDGE_IP:-} ]]; then
+                echo "edge_ip = \"$BH_EDGE_IP\""
+            fi
+            if bh_supports_sni && [[ -n ${TLS_SNI:-} ]]; then
+                echo "tls_sni = \"$TLS_SNI\""
+            fi
+            if [[ $PROTO == kcp ]]; then
+                echo "kcp_mode = \"${KCP_MODE:-fast}\""
+                echo "kcp_crypt = \"${BH_KCP_CRYPT:-aes-128}\""
+                echo "kcp_data_shards = ${BH_KCP_DATA_SHARDS:-0}"
+                echo "kcp_parity_shards = ${BH_KCP_PARITY_SHARDS:-0}"
+                echo "kcp_mtu = ${BH_KCP_MTU:-1350}"
+            fi
+            if [[ $PROTO == quic ]]; then
+                echo "quic_keepalive = ${BH_QUIC_KEEPALIVE:-10}"
+                echo "quic_max_idle = ${BH_QUIC_MAX_IDLE:-30}"
+            fi
+            if [[ $PROTO == tspu ]]; then
+                echo "tspu_fake_ttl = ${TSPU_FAKE_TTL:-3}"
+                echo "tspu_fake_sni = \"${TSPU_FAKE_SNI:-www.google.com}\""
+                echo "tspu_fake_count = ${TSPU_FAKE_COUNT:-1}"
+                if [[ ${TSPU_MULTISPLIT:-1} == 1 ]]; then echo "tspu_multisplit = true"; else echo "tspu_multisplit = false"; fi
+                if [[ ${TSPU_DISORDER:-1} == 1 ]]; then echo "tspu_disorder = true"; else echo "tspu_disorder = false"; fi
+                echo "tspu_split_pos = \"${TSPU_SPLIT_POS:-1,5,midsni}\""
+                echo "tspu_disorder_delay_ms = ${TSPU_DISORDER_DELAY_MS:-2}"
+            fi
         fi
     } > "$CORE_CONF"
 }
@@ -898,7 +1066,7 @@ ctrl_is_udp() {
     if [[ $CORE == frp ]]; then
         [[ $PROTO == kcp || $PROTO == quic || $PROTO == obfs-kcp || $PROTO == quic-h3 || $PROTO == quic-h3-obfs ]]
     else
-        [[ $PROTO == udp ]]
+        [[ $PROTO == udp || $PROTO == quic || $PROTO == kcp ]]
     fi
 }
 
@@ -982,7 +1150,7 @@ apply_rules() {
     if [[ $LINK_TYPE == direct ]]; then
         # Direct mode: open control port on TUN_IR_IP (Iran) and allow outbound/return on Kharej.
         if [[ $ROLE == iran ]]; then
-            if [[ $CORE == frp ]] && ctrl_is_udp; then
+            if { [[ $CORE == frp ]] && ctrl_is_udp; } || [[ $CORE == backhaul && $PROTO == udp ]]; then
                 fw_accept_dst_dport "$TUN_IR_IP" udp "$CTRL_PORT"
                 fw_accept_dst_dport "$TUN_IR_IP" tcp "$CTRL_PORT"
             elif ctrl_is_udp; then
@@ -996,7 +1164,12 @@ apply_rules() {
         else
             if [[ $IP_VER == 6 ]]; then
                 ipt6_ensure filter INPUT -p icmpv6 -j ACCEPT
-                if ctrl_is_udp; then
+                if [[ $CORE == backhaul && $PROTO == udp ]]; then
+                    ipt6_ensure filter OUTPUT -d "$REMOTE_IP" -p udp --dport "$CTRL_PORT" -j ACCEPT
+                    ipt6_ensure filter INPUT  -s "$REMOTE_IP" -p udp --sport "$CTRL_PORT" -j ACCEPT
+                    ipt6_ensure filter OUTPUT -d "$REMOTE_IP" -p tcp --dport "$CTRL_PORT" -j ACCEPT
+                    ipt6_ensure filter INPUT  -s "$REMOTE_IP" -p tcp --sport "$CTRL_PORT" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+                elif ctrl_is_udp; then
                     ipt6_ensure filter OUTPUT -d "$REMOTE_IP" -p udp --dport "$CTRL_PORT" -j ACCEPT
                     ipt6_ensure filter INPUT  -s "$REMOTE_IP" -p udp --sport "$CTRL_PORT" -j ACCEPT
                 else
@@ -1004,7 +1177,12 @@ apply_rules() {
                     ipt6_ensure filter INPUT  -s "$REMOTE_IP" -p tcp --sport "$CTRL_PORT" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
                 fi
             else
-                if ctrl_is_udp; then
+                if [[ $CORE == backhaul && $PROTO == udp ]]; then
+                    ipt_ensure filter OUTPUT -d "$REMOTE_IP" -p udp --dport "$CTRL_PORT" -j ACCEPT
+                    ipt_ensure filter INPUT  -s "$REMOTE_IP" -p udp --sport "$CTRL_PORT" -j ACCEPT
+                    ipt_ensure filter OUTPUT -d "$REMOTE_IP" -p tcp --dport "$CTRL_PORT" -j ACCEPT
+                    ipt_ensure filter INPUT  -s "$REMOTE_IP" -p tcp --sport "$CTRL_PORT" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+                elif ctrl_is_udp; then
                     ipt_ensure filter OUTPUT -d "$REMOTE_IP" -p udp --dport "$CTRL_PORT" -j ACCEPT
                     ipt_ensure filter INPUT  -s "$REMOTE_IP" -p udp --sport "$CTRL_PORT" -j ACCEPT
                 else
@@ -1309,7 +1487,7 @@ ensure_deps() {
 ensure_tls_cert() {
     [[ -s $TLS_CERT && -s $TLS_KEY ]] && return 0
     if ! command -v openssl >/dev/null 2>&1; then
-        info "openssl is needed for wss - trying to install..."
+        info "openssl is needed for ${PROTO:-TLS} - trying to install..."
         if command -v apt-get >/dev/null 2>&1; then apt-get install -y -qq openssl >/dev/null 2>&1
         elif command -v dnf >/dev/null 2>&1; then dnf install -y -q openssl >/dev/null 2>&1
         elif command -v yum >/dev/null 2>&1; then yum install -y -q openssl >/dev/null 2>&1
@@ -1535,7 +1713,7 @@ choose_proto() {
         PROTO=${FRP_PROTOS[$((10#$c - 1))]}
     else
         for i in "${!BACKHAUL_PROTOS[@]}"; do
-            printf '   %d) %-10s %s\n' $((i + 1)) "${BACKHAUL_PROTOS[i]}" "${BACKHAUL_PROTO_DESCS[i]}"
+            printf '   %2d) %-10s %s\n' $((i + 1)) "${BACKHAUL_PROTOS[i]}" "${BACKHAUL_PROTO_DESCS[i]}"
         done
         MENU_MAX=${#BACKHAUL_PROTOS[@]}
         ask_valid c "Select protocol" "1" valid_menu "Enter a number from 1 to $MENU_MAX."
@@ -1607,6 +1785,134 @@ configure_frp_antidpi() {
     fi
 }
 
+configure_backhaul_opts() {
+    BH_WS_FRAMED=0
+    BH_EDGE_IP=""
+    BH_ALLOW_ANY_IP=0
+    BH_MUX_VERSION=2
+    BH_CONN_POOL=""
+    BH_KCP_CRYPT="aes-128"
+    BH_KCP_DATA_SHARDS=0
+    BH_KCP_PARITY_SHARDS=0
+    BH_KCP_MTU=1350
+    BH_QUIC_KEEPALIVE=10
+    BH_QUIC_MAX_IDLE=30
+    TSPU_FAKE_TTL=3
+    TSPU_FAKE_SNI="www.google.com"
+    TSPU_FAKE_COUNT=1
+    TSPU_MULTISPLIT=1
+    TSPU_DISORDER=1
+    TSPU_SPLIT_POS="1,5,midsni"
+    TSPU_DISORDER_DELAY_MS=2
+    TLS_SNI=""
+    KCP_MODE="fast"
+
+    [[ $CORE == backhaul ]] || return 0
+
+    if [[ $PROTO == wsmux || $PROTO == wssmux ]]; then
+        echo
+        info "WS framing: enable ws_framed if passing through Cloudflare/Nginx/CDN (must match on both servers)."
+        ask_yn "Enable ws_framed?" n && BH_WS_FRAMED=1
+    fi
+
+    if [[ $PROTO == tcpmux || $PROTO == wsmux || $PROTO == wssmux ]]; then
+        local mv
+        echo
+        info "SMUX version (must match on both servers):"
+        echo "   1) v1 (legacy v6.4 compatible)"
+        echo "   2) v2 (recommended for v0.7.2-enhanced3; forces 8MB recv / 2MB stream window)"
+        MENU_MAX=2
+        ask_valid mv "Select SMUX version" "2" valid_menu "Enter 1 or 2."
+        BH_MUX_VERSION=$((10#$mv))
+    elif [[ $PROTO == tlsmux || $PROTO == kcp ]]; then
+        BH_MUX_VERSION=2
+    fi
+
+    if [[ $ROLE == iran ]] && bh_supports_allow_any_ip; then
+        echo
+        ask_yn "Allow client reconnections from any source IP (CGNAT/multi-IP Kharej)?" n && BH_ALLOW_ANY_IP=1
+    fi
+
+    if [[ $PROTO == tspu ]]; then
+        if [[ $LINK_TYPE != direct ]]; then
+            warn "Anti-TSPU 2026 ('tspu') is designed for Direct links over filtered ISP paths (it still works inside $LINK_TYPE)."
+        fi
+        if [[ $ROLE == kharej ]]; then
+            echo
+            info "Anti-TSPU 2026 settings (Enter = preset defaults: -f -1 -t 3 -p www.google.com + MultiSplit + Disorder):"
+            ask_valid TSPU_FAKE_TTL "Fake packet TTL (-t)" "3" valid_tspu_ttl "Enter a number from 1 to 64."
+            ask_valid TSPU_FAKE_SNI "Fake SNI host (-p)" "www.google.com" valid_opt_host "Hostname chars only: A-Z a-z 0-9 . -"
+            [[ -n $TSPU_FAKE_SNI ]] || TSPU_FAKE_SNI="www.google.com"
+            ask_valid TSPU_FAKE_COUNT "Fake ClientHello count (-f -1 => 1)" "1" valid_tspu_count "Enter a number from 0 to 5."
+            ask_yn "Enable MultiSplit?" y && TSPU_MULTISPLIT=1 || TSPU_MULTISPLIT=0
+            ask_yn "Enable Disorder (MultiDisorder)?" y && TSPU_DISORDER=1 || TSPU_DISORDER=0
+            ask_valid TSPU_SPLIT_POS "MultiSplit offsets" "1,5,midsni" valid_split_pos "Allowed chars: 0-9 a-z , _ - (e.g. 1,5,midsni)"
+            ask_valid TSPU_DISORDER_DELAY_MS "Disorder delay (ms)" "2" valid_tspu_delay "Enter a number from 1 to 50."
+        else
+            info "Iran side runs a TLS listener for 'tspu'; fake TTL/MultiSplit/Disorder run on the Kharej client (as root)."
+        fi
+    fi
+
+    if [[ $PROTO == kcp ]]; then
+        local kc
+        echo
+        info "Backhaul KCP mode (must match on both servers):"
+        echo "   1) fast   (recommended balance)"
+        echo "   2) fast2  (lower latency, 10ms interval)"
+        echo "   3) fast3  (most aggressive, lowest latency)"
+        echo "   4) normal (lowest overhead)"
+        MENU_MAX=4
+        ask_valid kc "Select KCP mode" "1" valid_menu "Enter 1 to 4."
+        case $((10#$kc)) in
+            2) KCP_MODE="fast2" ;;
+            3) KCP_MODE="fast3" ;;
+            4) KCP_MODE="normal" ;;
+            *) KCP_MODE="fast" ;;
+        esac
+
+        info "Backhaul KCP encryption (must match on both servers):"
+        echo "   1) aes-128 (recommended, fast)"
+        echo "   2) aes     (AES-256)"
+        echo "   3) salsa20"
+        echo "   4) none"
+        MENU_MAX=4
+        ask_valid kc "Select KCP encryption" "1" valid_menu "Enter 1 to 4."
+        case $((10#$kc)) in
+            2) BH_KCP_CRYPT="aes" ;;
+            3) BH_KCP_CRYPT="salsa20" ;;
+            4) BH_KCP_CRYPT="none" ;;
+            *) BH_KCP_CRYPT="aes-128" ;;
+        esac
+
+        ask_valid BH_KCP_DATA_SHARDS "KCP FEC data shards (0 = off, e.g. 10 for lossy links)" "0" valid_kcp_shards "Enter 0 to 255."
+        ask_valid BH_KCP_PARITY_SHARDS "KCP FEC parity shards (0 = off, e.g. 3 for lossy links)" "0" valid_kcp_shards "Enter 0 to 255."
+        ask_valid BH_KCP_MTU "KCP MTU" "1350" valid_kcp_mtu "Enter 576 to 1500."
+    fi
+
+    if [[ $PROTO == quic ]]; then
+        echo
+        ask_valid BH_QUIC_KEEPALIVE "QUIC keepalive period (seconds)" "10" valid_quic_ka "Enter 1 to 120."
+        ask_valid BH_QUIC_MAX_IDLE "QUIC max idle timeout (seconds)" "30" valid_quic_idle "Enter 5 to 300."
+    fi
+
+    if [[ $ROLE == kharej ]]; then
+        if bh_is_udp_tunnel; then
+            ask_valid BH_CONN_POOL "Backhaul connection pool size (UDP mux transports work best with 1-4)" "2" valid_bh_pool "Enter 1 to 64."
+        fi
+        if bh_supports_edge_ip; then
+            while true; do
+                ask BH_EDGE_IP "Optional CDN edge IP / host (Enter = direct connection)" ""
+                BH_EDGE_IP=$(strip_brackets "$BH_EDGE_IP")
+                valid_opt_ip_or_host "$BH_EDGE_IP" && break
+                err "Enter a valid IPv4/IPv6 address, hostname, or leave empty."
+            done
+        fi
+        if bh_supports_sni; then
+            ask_valid TLS_SNI "Optional TLS SNI / server name (Enter = auto)" "" valid_opt_host "Hostname chars only: A-Z a-z 0-9 . -"
+        fi
+    fi
+}
+
 prompt_ports() { # entered on Iran for Backhaul; on BOTH sides for FRP
     local raw m pub conflicts msg
     while true; do
@@ -1669,6 +1975,16 @@ print_summary() {
         [[ -n ${TLS_SNI:-} ]] && echo "  TLS SNI   : $TLS_SNI"
         frp_uses_kcp && echo "  KCP mode  : ${KCP_MODE:-fast}"
         frp_uses_dedicated_tcp_port && [[ $ROLE == iran && -n ${FRP_AUX_PORT:-} ]] && echo "  Aux port  : $FRP_AUX_PORT (internal unused frps bindPort, not exposed)"
+    else
+        bh_is_mux && echo "  SMUX ver  : v${BH_MUX_VERSION:-2}$([[ ${BH_MUX_VERSION:-2} == 2 ]] && echo ' (8MB recv / 2MB stream)')"
+        [[ $PROTO == wsmux || $PROTO == wssmux ]] && echo "  WS framed : $([[ ${BH_WS_FRAMED:-0} == 1 ]] && echo yes || echo no)"
+        bh_supports_allow_any_ip && [[ $ROLE == iran && ${BH_ALLOW_ANY_IP:-0} == 1 ]] && echo "  Any srcIP : yes"
+        [[ -n ${BH_EDGE_IP:-} ]] && echo "  Edge IP   : $BH_EDGE_IP"
+        [[ -n ${TLS_SNI:-} ]] && echo "  TLS SNI   : $TLS_SNI"
+        [[ $PROTO == kcp ]] && echo "  KCP opts  : mode=${KCP_MODE:-fast} crypt=${BH_KCP_CRYPT:-aes-128} fec=${BH_KCP_DATA_SHARDS:-0}/${BH_KCP_PARITY_SHARDS:-0} mtu=${BH_KCP_MTU:-1350}"
+        [[ $PROTO == quic ]] && echo "  QUIC opts : keepalive=${BH_QUIC_KEEPALIVE:-10}s max_idle=${BH_QUIC_MAX_IDLE:-30}s"
+        [[ $PROTO == tspu && $ROLE == kharej ]] && echo "  TSPU opts : ttl=${TSPU_FAKE_TTL:-3} sni=${TSPU_FAKE_SNI:-www.google.com} fake=${TSPU_FAKE_COUNT:-1} split=${TSPU_SPLIT_POS:-1,5,midsni} multisplit=${TSPU_MULTISPLIT:-1} disorder=${TSPU_DISORDER:-1} delay=${TSPU_DISORDER_DELAY_MS:-2}ms"
+        bh_is_udp_tunnel && [[ $ROLE == kharej && -n ${BH_CONN_POOL:-} ]] && echo "  Pool      : $BH_CONN_POOL"
     fi
     if [[ -n ${PORTS:-} ]]; then
         if [[ $ROLE == iran ]]; then
@@ -1752,14 +2068,15 @@ setup_tunnel() { # iran | kharej
     [[ $TOKEN == "123456" ]] && warn "Using the default token. The control port is only reachable inside the tunnel (or directly, in Direct mode), but a custom token is better."
 
     configure_frp_antidpi
+    configure_backhaul_opts
 
     ACCEPT_UDP=0
     PORTS=""
     if [[ $CORE == frp ]]; then
         ask_yn "Also forward UDP on those ports, besides TCP? (same answer on both servers)" n && ACCEPT_UDP=1
     else
-        if [[ $PROTO == tcp ]]; then
-            ask_yn "Also forward UDP on those ports (Backhaul UDP-over-TCP)? (same answer on both servers)" n && ACCEPT_UDP=1
+        if bh_supports_accept_udp; then
+            ask_yn "Also forward UDP on those ports (Backhaul UDP-over-${PROTO^^})? (same answer on both servers)" n && ACCEPT_UDP=1
         elif [[ $PROTO == udp ]]; then
             info "Backhaul 'udp' transport forwards UDP ports only (no TCP)."
         fi
@@ -1779,7 +2096,7 @@ setup_tunnel() { # iran | kharej
     ask_yn "Apply this configuration now?" y || { warn "Aborted - nothing was changed."; return 1; }
 
     fetch_core_binary 0 || { err "Cannot continue without the $CORE_NAME binary."; return 1; }
-    if [[ $ROLE == iran && $CORE == backhaul && ( $PROTO == wss || $PROTO == wssmux ) ]]; then
+    if [[ $ROLE == iran ]] && bh_needs_tls_cert; then
         ensure_tls_cert || return 1
     fi
 
@@ -1826,6 +2143,16 @@ setup_tunnel() { # iran | kharej
         fi
         info "FRP needs its port list entered on BOTH servers (Iran for the allow-list, Kharej for the actual proxies) - unlike Backhaul, which only needs it on Iran."
     else
+        if bh_is_mux; then
+            echo "  mux_version: ${BH_MUX_VERSION:-2}$([[ $PROTO == wsmux || $PROTO == wssmux ]] && echo " | ws_framed: $([[ ${BH_WS_FRAMED:-0} == 1 ]] && echo true || echo false)")"
+        fi
+        if [[ $PROTO == kcp ]]; then
+            echo "  kcp: mode=${KCP_MODE:-fast} | crypt=${BH_KCP_CRYPT:-aes-128} | fec=${BH_KCP_DATA_SHARDS:-0}/${BH_KCP_PARITY_SHARDS:-0} | mtu=${BH_KCP_MTU:-1350}"
+        elif [[ $PROTO == quic ]]; then
+            echo "  quic: keepalive=${BH_QUIC_KEEPALIVE:-10}s | max_idle=${BH_QUIC_MAX_IDLE:-30}s"
+        elif [[ $PROTO == tspu ]]; then
+            info "For 'tspu', check 'journalctl -u $CORE_SVC -n 20' on Kharej for 'Anti-TSPU 2026 active' (requires root/CAP_NET_RAW)."
+        fi
         info "The forwarded port list is only ever entered on the IRAN server - Kharej does not need it."
     fi
     if [[ $ROLE == kharej ]]; then
@@ -1843,11 +2170,14 @@ core_log() { # n [since]
 }
 
 # is the control port really owned by our core, for the chosen protocol?
+# Note: Backhaul 'udp' listens on TCP CTRL_PORT first and opens UDP CTRL_PORT after handshake.
 ctrl_ok() {
     local tcp udp
     tcp=$(ss -H -ltnp "sport = :$CTRL_PORT" 2>/dev/null | grep -c "$CORE_PROC")
     udp=$(ss -H -lunp "sport = :$CTRL_PORT" 2>/dev/null | grep -c "$CORE_PROC")
-    if ctrl_proto_is_udp; then (( udp > 0 )); else (( tcp > 0 )); fi
+    if bh_uses_both_ctrl; then (( tcp > 0 ))
+    elif ctrl_proto_is_udp; then (( udp > 0 ))
+    else (( tcp > 0 )); fi
 }
 
 # quick check without long blocking waits
@@ -1880,7 +2210,7 @@ verify_setup() { # start_ts
         elif grep -q "EOF" <<< "$log"; then
             echo "    -> 'EOF': TCP connects but the other end hangs up at once. Most common causes:"
             echo "       a) another program owns port $CTRL_PORT on the Iran server (Diagnose on Iran shows it)"
-            echo "       b) token, obfsKey, wsPath, profile, or protocol differ between the two servers"
+            echo "       b) token, obfsKey, wsPath, ws_framed, mux_version, kcp_mode/crypt, profile, or protocol differ between the two servers"
             echo "       c) the two servers run different binaries/versions (menu option 7)"
         elif grep -qiE "timeout|timed out" <<< "$log"; then
             echo "    -> timeouts: packets get lost inside the tunnel (MTU / GRE filtering, or a blocked path in Direct mode). Run Diagnose."
@@ -1925,6 +2255,13 @@ show_status() {
     if [[ $CORE == frp ]]; then
         frp_uses_obfs_key && echo "  Anti-DPI   : obfsKey set$([[ $PROTO == wss-stealth ]] && echo ", wsPath=${WS_PATH:-/ws}")$(frp_uses_kcp && echo ", kcpMode=${KCP_MODE:-fast}")"
         [[ -n ${TLS_SNI:-} ]] && echo "  TLS SNI    : $TLS_SNI"
+    else
+        bh_is_mux && echo "  SMUX       : v${BH_MUX_VERSION:-2}$([[ $PROTO == wsmux || $PROTO == wssmux ]] && echo ", ws_framed=$([[ ${BH_WS_FRAMED:-0} == 1 ]] && echo true || echo false)")"
+        [[ -n ${BH_EDGE_IP:-} ]] && echo "  Edge IP    : $BH_EDGE_IP"
+        [[ -n ${TLS_SNI:-} ]] && echo "  TLS SNI    : $TLS_SNI"
+        [[ $PROTO == kcp ]] && echo "  KCP        : mode=${KCP_MODE:-fast}, crypt=${BH_KCP_CRYPT:-aes-128}, fec=${BH_KCP_DATA_SHARDS:-0}/${BH_KCP_PARITY_SHARDS:-0}, mtu=${BH_KCP_MTU:-1350}"
+        [[ $PROTO == quic ]] && echo "  QUIC       : keepalive=${BH_QUIC_KEEPALIVE:-10}s, max_idle=${BH_QUIC_MAX_IDLE:-30}s"
+        [[ $PROTO == tspu && $ROLE == kharej ]] && echo "  Anti-TSPU  : ttl=${TSPU_FAKE_TTL:-3}, sni=${TSPU_FAKE_SNI:-www.google.com}, fake=${TSPU_FAKE_COUNT:-1}, split=${TSPU_SPLIT_POS:-1,5,midsni}"
     fi
     if [[ $LINK_TYPE == direct ]]; then
         echo "  Control    : $(bracket_addr "$TUN_IR_IP"):$CTRL_PORT   (direct mode: no MTU/MSS clamp applied)"
@@ -2072,7 +2409,7 @@ diagnose() {
                 echo "         a) ISP / datacenter / cloud security-group blocks IP protocol 47 (GRE)"
                 echo "         b) Peer server link type differs (e.g. one side 'gre', other side 'gretap')"
                 echo "         c) Peer server has wrong REMOTE_IP or is behind 1:1 NAT with mismatched public IP"
-                echo "         d) If protocol 47 is blocked upstream, re-run Setup with link type 'direct' + FRP stealth/wss-stealth/obfs-kcp/tls-frag!"
+                echo "         d) If protocol 47 is blocked upstream, re-run Setup with link type 'direct' + Backhaul tspu/quic/kcp/tls/h2 or FRP stealth/wss-stealth/obfs-kcp/tls-frag!"
             fi
         fi
     else
@@ -2131,7 +2468,7 @@ diagnose() {
         state=$(client_state)
         if [[ $state == up ]]; then
             res ok "Tunnel is established (client log); skipping the raw probe so it cannot disturb live traffic"
-        elif ctrl_proto_is_udp; then
+        elif { [[ $CORE == frp ]] && ctrl_proto_is_udp; } || bh_is_udp_tunnel; then
             res warn "UDP-based transport ($PROTO) cannot be probed with a plain TCP connect - read the client log below"
         else
             timeout 3 bash -c "exec 3<>/dev/tcp/$PEER_IP/$CTRL_PORT" 2>/dev/null
