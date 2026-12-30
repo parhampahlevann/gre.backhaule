@@ -1,14 +1,26 @@
 #!/bin/bash
 # ==============================================================================
-# GRE / GRETAP / IPIP / Direct + Backhaul/FRP  Reverse Tunnel Manager  v6.7
+# GRE / GRETAP / IPIP / ICMP / Direct + Backhaul/FRP  Reverse Tunnel Manager  v6.8
 #
-#   Iran  server : TUN_IR_IP   <== GRE, GRETAP, IPIP or Direct (MTU/MSS fixed in L2/L3 tunnels) ==>   Kharej client : TUN_KH_IP
+#   Iran  server : TUN_IR_IP   <== GRE, GRETAP, IPIP, ICMP or Direct (MTU/MSS fixed in L2/L3 tunnels) ==>   Kharej client : TUN_KH_IP
 #
 # Data path
 #   user (IPv4 or IPv6) -> Iran public IP:PORT (core dual-stack [::]:PORT listener)
-#        -> core control + data channels travel INSIDE the GRE/GRETAP/IPIP link, or straight
+#        -> core control + data channels travel INSIDE the GRE/GRETAP/IPIP/ICMP link, or straight
 #           over the public IP when Direct mode is used
 #        -> core client on Kharej -> 127.0.0.1:TARGET_PORT on the Kharej box
+#
+# Added in v6.8
+#   1. Added ICMP tunnel link type (`icmp`) alongside `gre`, `gretap`, `ipip`, and `direct`:
+#      - Creates a real Layer-3 TUN interface `icmp1` via `/dev/net/tun` backed by lightweight
+#        `icmp-tun.service` (`/etc/backhaul-gretap/icmp-tun.py`, zero external binary downloads).
+#      - Supports both IPv4 ICMP (proto 1) and IPv6 ICMPv6 (proto 58), `client-server` mode
+#        (Kharej Echo Request -> Iran Echo Reply + adaptive poll for stateful firewalls/NAT)
+#        and `symmetric` mode (Echo Request both ways).
+#      - Uses magic `BHIC` header + direction byte + `chan_id` + `SO_MARK 0xb1c7` kernel
+#        echo-reply suppression so normal pings still work and reflected replies never loop.
+#      - Applies identical MTU/MSS clamping, explicit /32 route, rp_filter=0, nat exemptions,
+#        cleanup, status, and diagnose checks as GRE/GRETAP/IPIP.
 #
 # Added in v6.7
 #   1. Added local tunnel IPv4 preset `10.200.200.1 <-> 10.200.200.2 (/30)` (9 presets + Custom).
@@ -109,7 +121,7 @@
 #      when entering FRP ports on Kharej.
 # ==============================================================================
 
-VERSION="6.7"
+VERSION="6.8"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -122,6 +134,7 @@ CONF_FILE="$CONFIG_DIR/tunnel.conf"
 LAST_BENCH_FILE="$CONFIG_DIR/last_bench.conf"
 LAST_BENCH_REPORT="$CONFIG_DIR/last_bench_report.txt"
 CTL_SH="$CONFIG_DIR/gretap-ctl.sh"
+ICMP_PY="$CONFIG_DIR/icmp-tun.py"
 NATT_PY="$CONFIG_DIR/xfrm-natt.py"
 XFRM_STATE_FILE="/run/bhgt-xfrm-state.conf"
 XFRM_REQID="10047"
@@ -149,6 +162,7 @@ BACKHAUL_ARM64_URL="https://github.com/user-attachments/files/36917546/backhaul_
 
 UNIT_DIR="/etc/systemd/system"
 LINK_SVC="gretap-tunnel.service"
+ICMP_SVC="icmp-tun.service"
 NATT_SVC="xfrm-natt.service"
 BACKHAUL_SVC="backhaul-tunnel.service"
 FRP_SVC="frp-tunnel.service"
@@ -221,12 +235,13 @@ PROFILE_DESCS=(
 )
 
 # tunnel link types
-LINK_TYPES=(gre gretap ipip direct)
+LINK_TYPES=(gre gretap ipip icmp direct)
 LINK_TYPE_DESCS=(
     "GRE     - layer-3 point-to-point (IP proto 47), lowest GRE overhead"
     "GRETAP  - layer-2 Ethernet over GRE (IP proto 47, what older versions used)"
     "IPIP    - layer-3 IP-in-IP (IP proto 4, lowest tunnel header overhead)"
-    "Direct  - no GRE/GRETAP/IPIP: the core connects straight over the public IP (best with IPv6, skips the tunnel IP pair)"
+    "ICMP    - layer-3 TUN over ICMP/ICMPv6 Echo (proto 1/58, needs python3 + /dev/net/tun)"
+    "Direct  - no GRE/GRETAP/IPIP/ICMP: the core connects straight over the public IP (best with IPv6, skips the tunnel IP pair)"
 )
 
 # ------------------------------------------------------------------------------
@@ -625,21 +640,24 @@ set_link_vars() {
     case ${LINK_TYPE:-gretap} in
         gre)    LINK_TYPE=gre;    IFACE="gretun1" ;;
         ipip)   LINK_TYPE=ipip;   IFACE="ipip1" ;;
+        icmp)   LINK_TYPE=icmp;   IFACE="icmp1" ;;
         direct) LINK_TYPE=direct; IFACE="" ;;
         *)      LINK_TYPE=gretap; IFACE="gretap1" ;;
     esac
     if [[ $LINK_TYPE == direct ]]; then
-        LINK_LABEL="Direct (no GRE/GRETAP/IPIP, native IPv$IP_VER)"
+        LINK_LABEL="Direct (no GRE/GRETAP/IPIP/ICMP, native IPv$IP_VER)"
     elif [[ $IP_VER == 6 ]]; then
         case $LINK_TYPE in
             gre)  LINK_LABEL="GRE over IPv6 (layer 3)" ;;
             ipip) LINK_LABEL="IPIP (ipip6) over IPv6 (layer 3)" ;;
+            icmp) LINK_LABEL="ICMPv6 tunnel (layer 3 TUN)" ;;
             *)    LINK_LABEL="GRETAP over IPv6 (layer 2)" ;;
         esac
     else
         case $LINK_TYPE in
             gre)  LINK_LABEL="GRE (layer 3)" ;;
             ipip) LINK_LABEL="IPIP (layer 3)" ;;
+            icmp) LINK_LABEL="ICMP tunnel (layer 3 TUN)" ;;
             *)    LINK_LABEL="GRETAP (layer 2)" ;;
         esac
     fi
@@ -807,6 +825,8 @@ save_conf() {
         printf 'XFRM_KEY=%q\n'             "${XFRM_KEY:-}"
         printf 'XFRM_NATT=%q\n'            "${XFRM_NATT:-1}"
         printf 'XFRM_NATT_PORT=%q\n'       "${XFRM_NATT_PORT:-4500}"
+        printf 'ICMP_MODE=%q\n'            "${ICMP_MODE:-client-server}"
+        printf 'ICMP_KEY=%q\n'             "${ICMP_KEY:-}"
     } > "$CONF_FILE"
 }
 
@@ -862,6 +882,8 @@ load_conf() {
     XFRM_KEY=${XFRM_KEY:-}
     XFRM_NATT=${XFRM_NATT:-1}
     XFRM_NATT_PORT=${XFRM_NATT_PORT:-4500}
+    ICMP_MODE=${ICMP_MODE:-client-server}
+    ICMP_KEY=${ICMP_KEY:-}
     LOCAL_IP=$(canon_ip "${LOCAL_IP:-}")
     REMOTE_IP=$(canon_ip "${REMOTE_IP:-}")
     TUN_IR_IP=$(canon_ip "$TUN_IR_IP")
@@ -1141,6 +1163,271 @@ write_core_conf() {
         frp) write_frp_conf ;;
         *)   write_backhaul_conf ;;
     esac
+}
+
+# lightweight Layer-3 TUN <-> raw ICMP/ICMPv6 Echo tunnel daemon (zero external binaries)
+write_icmp_helper() {
+    mkdir -p "$CONFIG_DIR"
+    cat <<'ICMP_EOF' > "$ICMP_PY"
+#!/usr/bin/env python3
+import argparse
+import fcntl
+import hashlib
+import os
+import re
+import selectors
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+TUNSETIFF = 0x400454ca
+IFF_TUN = 0x0001
+IFF_NO_PI = 0x1000
+SOL_SOCKET_MARK = 36
+MARK_VAL = 0xB1C7
+MAGIC = b"BHIC"
+VER = 1
+PTYPE_DATA = 0x01
+PTYPE_KA = 0x02
+
+
+def icmp4_checksum(data):
+    if len(data) & 1:
+        data = data + b"\x00"
+    s = sum(struct.unpack("!%dH" % (len(data) // 2), data))
+    while s >> 16:
+        s = (s & 0xFFFF) + (s >> 16)
+    return (~s) & 0xFFFF
+
+
+def run_quiet(cmd):
+    try:
+        return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5)
+    except Exception:
+        return None
+
+
+def setup_tun(iface, self_ip, peer_ip, pfx, mtu, remote_ip, is_v6):
+    tun_fd = os.open("/dev/net/tun", os.O_RDWR)
+    ifr = struct.pack("16sH22x", iface.encode("ascii"), IFF_TUN | IFF_NO_PI)
+    fcntl.ioctl(tun_fd, TUNSETIFF, ifr)
+    run_quiet(["ip", "addr", "replace", "%s/%s" % (self_ip, pfx), "dev", iface])
+    run_quiet(["ip", "link", "set", "dev", iface, "mtu", str(mtu), "up"])
+    run_quiet(["ip", "route", "replace", "%s/32" % peer_ip, "dev", iface, "src", self_ip])
+    run_quiet(["sysctl", "-qw", "net.ipv4.ip_forward=1"])
+    run_quiet(["sysctl", "-qw", "net.ipv4.conf.all.rp_filter=0"])
+    run_quiet(["sysctl", "-qw", "net.ipv4.conf.default.rp_filter=0"])
+    run_quiet(["sysctl", "-qw", "net.ipv4.conf.%s.rp_filter=0" % iface])
+    ip_flag = "-6" if is_v6 else "-4"
+    r = run_quiet(["ip", ip_flag, "route", "get", remote_ip])
+    if r and r.stdout:
+        m = re.search(r"\bdev\s+(\S+)", r.stdout)
+        if m:
+            run_quiet(["sysctl", "-qw", "net.ipv4.conf.%s.rp_filter=0" % m.group(1)])
+    os.set_blocking(tun_fd, False)
+    return tun_fd
+
+
+def main():
+    stop_flag = [False]
+
+    def _stop(_s, _f):
+        stop_flag[0] = True
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--role", required=True, choices=["iran", "kharej"])
+    ap.add_argument("--iface", required=True)
+    ap.add_argument("--remote", required=True)
+    ap.add_argument("--self-ip", required=True)
+    ap.add_argument("--peer-ip", required=True)
+    ap.add_argument("--pfx", required=True)
+    ap.add_argument("--mtu", required=True, type=int)
+    ap.add_argument("--mode", default="client-server", choices=["client-server", "symmetric"])
+    ap.add_argument("--key", required=True)
+    args = ap.parse_args()
+
+    is_v6 = ":" in args.remote
+    remote_clean = args.remote.split("%", 1)[0]
+    remote_bytes = socket.inet_pton(socket.AF_INET6 if is_v6 else socket.AF_INET, remote_clean)
+
+    digest = hashlib.sha256(("BHIC|" + args.key).encode("utf-8")).digest()
+    chan_id = struct.unpack("!H", digest[:2])[0] or 0xB1C7
+    icmp_id = struct.unpack("!H", digest[2:4])[0] or 0xB1C7
+
+    dir_out = 0x10 if args.role == "iran" else 0x20
+    dir_in = 0x20 if args.role == "iran" else 0x10
+
+    if is_v6:
+        raw_sock = socket.socket(socket.AF_INET6, socket.SOCK_RAW, 58)
+        if args.mode == "client-server":
+            tx_type = 129 if args.role == "iran" else 128
+            rx_type = 128 if args.role == "iran" else 129
+        else:
+            tx_type = 128
+            rx_type = 128
+        dst_addr = (remote_clean, 0, 0, 0)
+    else:
+        raw_sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
+        if args.mode == "client-server":
+            tx_type = 0 if args.role == "iran" else 8
+            rx_type = 8 if args.role == "iran" else 0
+        else:
+            tx_type = 8
+            rx_type = 8
+        dst_addr = (remote_clean, 0)
+
+    for opt in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+        try:
+            raw_sock.setsockopt(socket.SOL_SOCKET, opt, 4194304)
+        except OSError:
+            pass
+    try:
+        raw_sock.setsockopt(socket.SOL_SOCKET, SOL_SOCKET_MARK, MARK_VAL)
+    except OSError:
+        pass
+    raw_sock.setblocking(False)
+
+    tun_fd = setup_tun(args.iface, args.self_ip, args.peer_ip, args.pfx, args.mtu, remote_clean, is_v6)
+    sel = selectors.DefaultSelector()
+    sel.register(tun_fd, selectors.EVENT_READ, "tun")
+    sel.register(raw_sock, selectors.EVENT_READ, "raw")
+
+    peer_id = icmp_id
+    peer_seq = 0
+    tx_seq = 0
+    last_tx_ts = 0.0
+    need_fast_poll = False
+
+    def send_icmp(ptype, payload):
+        nonlocal tx_seq, last_tx_ts
+        if args.mode == "client-server" and args.role == "iran":
+            cur_id = peer_id
+            cur_seq = peer_seq
+        else:
+            tx_seq = (tx_seq + 1) & 0xFFFF
+            cur_id = icmp_id
+            cur_seq = tx_seq
+        body = MAGIC + struct.pack("!BBH", VER, dir_out | ptype, chan_id) + payload
+        if is_v6:
+            pkt = struct.pack("!BBHHH", tx_type, 0, 0, cur_id, cur_seq) + body
+        else:
+            hdr0 = struct.pack("!BBHHH", tx_type, 0, 0, cur_id, cur_seq)
+            ck = icmp4_checksum(hdr0 + body)
+            pkt = struct.pack("!BBHHH", tx_type, 0, ck, cur_id, cur_seq) + body
+        try:
+            raw_sock.sendto(pkt, dst_addr)
+            last_tx_ts = time.monotonic()
+        except BlockingIOError:
+            pass
+        except OSError:
+            pass
+
+    if args.role == "kharej":
+        send_icmp(PTYPE_KA, b"")
+
+    try:
+        while not stop_flag[0]:
+            wait_s = 0.01 if (args.mode == "client-server" and args.role == "kharej" and need_fast_poll) else 0.05
+            events = sel.select(timeout=wait_s)
+            for key, _ in events:
+                if key.data == "tun":
+                    for _ in range(64):
+                        try:
+                            pkt = os.read(tun_fd, 65535)
+                        except BlockingIOError:
+                            break
+                        except OSError:
+                            stop_flag[0] = True
+                            break
+                        if not pkt:
+                            break
+                        if len(pkt) < 20 or (pkt[0] >> 4) != 4:
+                            continue
+                        send_icmp(PTYPE_DATA, pkt)
+                        need_fast_poll = False
+                else:
+                    for _ in range(64):
+                        try:
+                            data, addr = raw_sock.recvfrom(65535)
+                        except BlockingIOError:
+                            break
+                        except OSError:
+                            break
+                        if is_v6:
+                            src_s = addr[0].split("%", 1)[0]
+                            try:
+                                if socket.inet_pton(socket.AF_INET6, src_s) != remote_bytes:
+                                    continue
+                            except OSError:
+                                continue
+                            icmp_off = 0
+                        else:
+                            if len(data) < 36:
+                                continue
+                            ihl = (data[0] & 0x0F) * 4
+                            if ihl < 20 or len(data) < ihl + 16:
+                                continue
+                            if data[12:16] != remote_bytes:
+                                continue
+                            icmp_off = ihl
+                        if len(data) < icmp_off + 16:
+                            continue
+                        it, ic, _ck, rid, rseq = struct.unpack("!BBHHH", data[icmp_off:icmp_off + 8])
+                        if it != rx_type or ic != 0:
+                            continue
+                        bh = data[icmp_off + 8:icmp_off + 16]
+                        if bh[:4] != MAGIC:
+                            continue
+                        ver, dirtype, cid = struct.unpack("!BBH", bh[4:8])
+                        if ver != VER or cid != chan_id or (dirtype & 0xF0) != dir_in:
+                            continue
+                        if args.mode == "client-server" and args.role == "iran":
+                            peer_id = rid
+                            peer_seq = rseq
+                        ptype = dirtype & 0x0F
+                        if ptype == PTYPE_DATA:
+                            inner = data[icmp_off + 16:]
+                            if len(inner) >= 20:
+                                try:
+                                    os.write(tun_fd, inner)
+                                except BlockingIOError:
+                                    pass
+                                except OSError:
+                                    pass
+                                if args.mode == "client-server" and args.role == "kharej":
+                                    need_fast_poll = True
+            now = time.monotonic()
+            if args.mode == "client-server" and args.role == "kharej":
+                if need_fast_poll and (now - last_tx_ts) >= 0.008:
+                    send_icmp(PTYPE_KA, b"")
+                    need_fast_poll = False
+                elif (now - last_tx_ts) >= 0.25:
+                    send_icmp(PTYPE_KA, b"")
+            elif (now - last_tx_ts) >= 10.0:
+                send_icmp(PTYPE_KA, b"")
+    finally:
+        sel.close()
+        try:
+            os.close(tun_fd)
+        except Exception:
+            pass
+        try:
+            raw_sock.close()
+        except Exception:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+ICMP_EOF
+    chmod 755 "$ICMP_PY"
 }
 
 # lightweight UDP_ENCAP_ESPINUDP socket holder for kernel XFRM NAT-T (RFC 3948)
@@ -1510,8 +1797,18 @@ apply_rules() {
             fi
         fi
     else
-        # GRE / GRETAP / IPIP mode: allow outer IP protocol (47 for GRE/GRETAP, 4 for IPIP) + inner IPv4 traffic.
-        if [[ $IP_VER == 6 ]]; then
+        # GRE / GRETAP / IPIP / ICMP mode: allow outer IP protocol + inner IPv4 traffic.
+        if [[ $LINK_TYPE == icmp ]]; then
+            if [[ $IP_VER == 6 ]]; then
+                ipt6_ensure filter INPUT  -p icmpv6 -j ACCEPT
+                ipt6_ensure filter OUTPUT -p icmpv6 -j ACCEPT
+                ipt6_ensure filter OUTPUT -d "$REMOTE_IP" -p icmpv6 --icmpv6-type echo-reply -m mark ! --mark 0xb1c7 -j DROP 2>/dev/null || true
+            else
+                ipt_ensure filter INPUT  -p icmp -s "$REMOTE_IP" -j ACCEPT
+                ipt_ensure filter OUTPUT -p icmp -d "$REMOTE_IP" -j ACCEPT
+                ipt_ensure filter OUTPUT -d "$REMOTE_IP" -p icmp --icmp-type echo-reply -m mark ! --mark 0xb1c7 -j DROP 2>/dev/null || true
+            fi
+        elif [[ $IP_VER == 6 ]]; then
             ipt6_ensure filter INPUT  -p icmpv6 -j ACCEPT
             ipt6_ensure filter OUTPUT -p icmpv6 -j ACCEPT
             ipt6_ensure filter INPUT  -p "$outer_proto" -s "$REMOTE_IP" -j ACCEPT
@@ -1526,7 +1823,7 @@ apply_rules() {
         ipt_ensure filter FORWARD -i "$IFACE" -j ACCEPT
         ipt_ensure filter FORWARD -o "$IFACE" -j ACCEPT
 
-        # --- mangle: MSS clamp (only meaningful with the extra GRE/GRETAP/IPIP header)
+        # --- mangle: MSS clamp (only meaningful with the extra GRE/GRETAP/IPIP/ICMP header)
         ipt_ensure mangle FORWARD -o "$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$MSS_VAL"
         ipt_ensure mangle FORWARD -i "$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$MSS_VAL"
         ipt_ensure mangle OUTPUT  -o "$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$MSS_VAL"
@@ -1613,7 +1910,30 @@ case "$1" in
             sysctl -qw net.ipv6.bindv6only=0 2>/dev/null
             [[ $IP_VER == 6 && $LINK_TYPE == direct ]] && sysctl -qw net.ipv6.ip_nonlocal_bind=1 2>/dev/null
         fi
-        if [[ $LINK_TYPE != direct ]]; then
+        if [[ $LINK_TYPE == icmp ]]; then
+            # icmp-tun.service creates and configures icmp1 via /dev/net/tun.
+            ip link del gretun1 2>/dev/null
+            ip link del gretap1 2>/dev/null
+            ip link del ipip1 2>/dev/null
+            modprobe tun 2>/dev/null || true
+            for _ in $(seq 1 15); do has_self_ip && break; sleep 1; done
+            if ! has_self_ip; then
+                echo "ERROR: $IFACE has no $SELF_IP address (check: journalctl -u icmp-tun.service -n 20)" >&2
+                exit 1
+            fi
+            phys_if=""
+            if [[ $IP_VER == 6 ]]; then
+                phys_if=$(ip -6 route get "$REMOTE_IP" 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n1)
+            else
+                phys_if=$(ip -4 route get "$REMOTE_IP" 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n1)
+            fi
+            ip route replace "$PEER_IP/32" dev "$IFACE" src "$SELF_IP" 2>/dev/null
+            sysctl -qw "net.ipv4.ip_forward=1" 2>/dev/null
+            sysctl -qw "net.ipv4.conf.all.rp_filter=0" 2>/dev/null
+            sysctl -qw "net.ipv4.conf.default.rp_filter=0" 2>/dev/null
+            sysctl -qw "net.ipv4.conf.$IFACE.rp_filter=0" 2>/dev/null
+            [[ -n $phys_if ]] && sysctl -qw "net.ipv4.conf.$phys_if.rp_filter=0" 2>/dev/null
+        elif [[ $LINK_TYPE != direct ]]; then
             if [[ $LINK_TYPE == ipip ]]; then
                 if [[ $IP_VER == 6 ]]; then
                     modprobe ip6_tunnel 2>/dev/null
@@ -1754,7 +2074,8 @@ case "$1" in
         ip link del gretun1 2>/dev/null
         ip link del gretap1 2>/dev/null
         ip link del ipip1 2>/dev/null
-        [[ -n $IFACE ]] && ip link del "$IFACE" 2>/dev/null
+        [[ $LINK_TYPE != icmp ]] && ip link del icmp1 2>/dev/null
+        [[ -n $IFACE && $LINK_TYPE != icmp ]] && ip link del "$IFACE" 2>/dev/null
         exit 0
         ;;
     prestart)
@@ -1801,7 +2122,7 @@ CTL_EOF
 }
 
 write_units() {
-    local other_svc core_after="$LINK_SVC" core_wants=""
+    local other_svc link_after="network-online.target" link_requires="" core_after="$LINK_SVC" core_wants=""
     local natt_bind="$LOCAL_IP" natt_peer="$REMOTE_IP" natt_ka=0
     if [[ $LINK_TYPE != direct ]]; then
         natt_bind="$SELF_IP"
@@ -1809,11 +2130,40 @@ write_units() {
     fi
     [[ $ROLE == kharej ]] && natt_ka=1
 
+    if [[ $LINK_TYPE == icmp ]]; then
+        write_icmp_helper
+        cat > "$UNIT_DIR/$ICMP_SVC" <<EOF
+[Unit]
+Description=ICMP/ICMPv6 Layer-3 TUN daemon (gre-tunnel-manager)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=-/sbin/modprobe tun
+ExecStart=/usr/bin/python3 $ICMP_PY --role $ROLE --iface $IFACE --remote $REMOTE_IP --self-ip $SELF_IP --peer-ip $PEER_IP --pfx $PFX --mtu $MTU_VAL --mode ${ICMP_MODE:-client-server} --key ${ICMP_KEY:-$TOKEN}
+Restart=always
+RestartSec=2
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        link_after="network-online.target $ICMP_SVC"
+        link_requires="Requires=$ICMP_SVC"
+    else
+        systemctl stop "$ICMP_SVC" >/dev/null 2>&1
+        systemctl disable "$ICMP_SVC" >/dev/null 2>&1
+        rm -f "$UNIT_DIR/$ICMP_SVC" "$ICMP_PY"
+        ip link del icmp1 2>/dev/null || true
+    fi
+
     cat > "$UNIT_DIR/$LINK_SVC" <<EOF
 [Unit]
 Description=$LINK_LABEL tunnel and firewall rules (gre-tunnel-manager)
-After=network-online.target
+After=$link_after
 Wants=network-online.target
+${link_requires}
 
 [Service]
 Type=oneshot
@@ -1885,6 +2235,9 @@ EOF
 
     systemctl daemon-reload
     systemctl enable "$LINK_SVC" "$CORE_SVC" >/dev/null 2>&1
+    if [[ $LINK_TYPE == icmp ]]; then
+        systemctl enable "$ICMP_SVC" >/dev/null 2>&1
+    fi
     if uses_xfrm_nat && [[ ${XFRM_NATT:-1} == 1 ]]; then
         systemctl enable "$NATT_SVC" >/dev/null 2>&1
     fi
@@ -1892,7 +2245,7 @@ EOF
 
 stop_services() {
     local b
-    systemctl stop "$BACKHAUL_SVC" "$FRP_SVC" "$LEGACY_FRP_SVC" "$NATT_SVC" "$LINK_SVC" >/dev/null 2>&1
+    systemctl stop "$BACKHAUL_SVC" "$FRP_SVC" "$LEGACY_FRP_SVC" "$NATT_SVC" "$LINK_SVC" "$ICMP_SVC" >/dev/null 2>&1
     for b in "$BACKHAUL_BIN" "$FRPS_BIN" "$FRPC_BIN" "$LEGACY_FRPS_BIN" "$LEGACY_FRPC_BIN"; do
         pkill -f -- "$b -c $CONFIG_DIR/" 2>/dev/null
     done
@@ -2431,6 +2784,22 @@ configure_backhaul_opts() {
     fi
 }
 
+configure_icmp_opts() {
+    ICMP_MODE="client-server"
+    ICMP_KEY=""
+    [[ $LINK_TYPE == icmp ]] || return 0
+    local im
+    echo
+    info "ICMP tunnel mode (must match on both servers):"
+    echo "   1) client-server - Kharej Echo Request -> Iran Echo Reply + adaptive poll (recommended for NAT/firewalls)"
+    echo "   2) symmetric     - Echo Request both ways (lowest latency if both servers allow inbound Echo Request)"
+    MENU_MAX=2
+    ask_valid im "Select ICMP mode" "1" valid_menu "Enter 1 or 2."
+    if (( 10#$im == 2 )); then ICMP_MODE="symmetric"; else ICMP_MODE="client-server"; fi
+    ask_valid ICMP_KEY "ICMP channel key (must match both sides; Enter = reuse token)" "$TOKEN" valid_token "1-64 chars from: A-Z a-z 0-9 . _ ~ @ % + = -"
+    [[ -e /dev/net/tun ]] || warn "/dev/net/tun not found - kernel TUN support is required for ICMP tunnel."
+}
+
 configure_xfrm_nat_opts() {
     XFRM_KEY=""
     XFRM_NATT=1
@@ -2536,6 +2905,9 @@ print_summary() {
         [[ $PROTO == tspu && $ROLE == kharej ]] && echo "  TSPU opts : ttl=${TSPU_FAKE_TTL:-3} sni=${TSPU_FAKE_SNI:-www.google.com} fake=${TSPU_FAKE_COUNT:-1} split=${TSPU_SPLIT_POS:-1,5,midsni} multisplit=${TSPU_MULTISPLIT:-1} disorder=${TSPU_DISORDER:-1} delay=${TSPU_DISORDER_DELAY_MS:-2}ms"
         bh_is_udp_tunnel && [[ $ROLE == kharej && -n ${BH_CONN_POOL:-} ]] && echo "  Pool      : $BH_CONN_POOL"
     fi
+    if [[ $LINK_TYPE == icmp ]]; then
+        echo "  ICMP opts : mode=${ICMP_MODE:-client-server}   key set (chan_id derived via SHA-256)"
+    fi
     if uses_xfrm_nat; then
         if [[ ${XFRM_NATT:-1} == 1 ]]; then
             echo "  XFRM/NAT  : ESP AES-256-GCM (mode transport) + NAT-T UDP/${XFRM_NATT_PORT:-4500} + MSS clamp"
@@ -2631,6 +3003,7 @@ setup_tunnel() { # iran | kharej
 
     configure_frp_antidpi
     configure_backhaul_opts
+    configure_icmp_opts
     configure_xfrm_nat_opts
 
     ACCEPT_UDP=0
@@ -2659,7 +3032,7 @@ setup_tunnel() { # iran | kharej
     ask_yn "Apply this configuration now?" y || { warn "Aborted - nothing was changed."; return 1; }
 
     fetch_core_binary 0 || { err "Cannot continue without the $CORE_NAME binary."; return 1; }
-    if uses_xfrm_nat && [[ ${XFRM_NATT:-1} == 1 ]]; then
+    if [[ $LINK_TYPE == icmp ]] || { uses_xfrm_nat && [[ ${XFRM_NATT:-1} == 1 ]]; }; then
         ensure_python3 || return 1
     fi
     if [[ $ROLE == iran ]] && bh_needs_tls_cert; then
@@ -2685,6 +3058,13 @@ setup_tunnel() { # iran | kharej
     write_units
 
     info "Starting $LINK_LABEL + $CORE_NAME..."
+    if [[ $LINK_TYPE == icmp ]]; then
+        if ! systemctl restart "$ICMP_SVC"; then
+            err "$ICMP_SVC failed to start:"
+            journalctl -u "$ICMP_SVC" -n 15 --no-pager -o cat
+            return 1
+        fi
+    fi
     if ! systemctl restart "$LINK_SVC"; then
         err "$LINK_LABEL service failed to start:"
         journalctl -u "$LINK_SVC" -n 15 --no-pager -o cat
@@ -2727,6 +3107,9 @@ setup_tunnel() { # iran | kharej
             info "For 'tspu', check 'journalctl -u $CORE_SVC -n 20' on Kharej for 'Anti-TSPU 2026 active' (requires root/CAP_NET_RAW)."
         fi
         info "The forwarded port list is only ever entered on the IRAN server - Kharej does not need it."
+    fi
+    if [[ $LINK_TYPE == icmp ]]; then
+        echo "  icmpMode: ${ICMP_MODE:-client-server} | icmpKey: ${ICMP_KEY:-$TOKEN}"
     fi
     if uses_xfrm_nat; then
         echo "  xfrmKey: ${XFRM_KEY:-$TOKEN} | xfrmNatt: $([[ ${XFRM_NATT:-1} == 1 ]] && echo "yes (UDP/${XFRM_NATT_PORT:-4500})" || echo "no (raw ESP proto 50)")"
@@ -2877,7 +3260,9 @@ show_status() {
     fi
 
     local s
-    local -a svcs=("$LINK_SVC")
+    local -a svcs=()
+    [[ $LINK_TYPE == icmp ]] && svcs+=("$ICMP_SVC")
+    svcs+=("$LINK_SVC")
     uses_xfrm_nat && [[ ${XFRM_NATT:-1} == 1 ]] && svcs+=("$NATT_SVC")
     svcs+=("$CORE_SVC")
     for s in "${svcs[@]}"; do
@@ -2915,6 +3300,9 @@ diagnose() {
     load_conf || { err "Not configured yet - run option 1 or 2 first."; return 1; }
     local outer_proto_desc="47 (GRE)"
     [[ $LINK_TYPE == ipip ]] && outer_proto_desc="4 (IPIP)"
+    if [[ $LINK_TYPE == icmp ]]; then
+        [[ $IP_VER == 6 ]] && outer_proto_desc="58 (ICMPv6)" || outer_proto_desc="1 (ICMP)"
+    fi
     echo -e "\n${CYAN}================ DIAGNOSE ($ROLE | $LINK_LABEL | $CORE_NAME/$PROTO) ================${NC}"
 
     echo -e "\n${CYAN}1) Binary${NC}"
@@ -2926,6 +3314,9 @@ diagnose() {
     fi
 
     echo -e "\n${CYAN}2) Services${NC}"
+    if [[ $LINK_TYPE == icmp ]]; then
+        if systemctl is-active -q "$ICMP_SVC"; then res ok "$ICMP_SVC active (mode=${ICMP_MODE:-client-server})"; else res bad "$ICMP_SVC is $(systemctl is-active "$ICMP_SVC")"; fi
+    fi
     if systemctl is-active -q "$LINK_SVC"; then res ok "$LINK_SVC active"; else res bad "$LINK_SVC is $(systemctl is-active "$LINK_SVC")"; fi
     if systemctl is-active -q "$CORE_SVC"; then
         res ok "$CORE_SVC active (restarts so far: $(systemctl show -p NRestarts --value "$CORE_SVC" 2>/dev/null || echo '?'))"
@@ -2946,7 +3337,9 @@ diagnose() {
         cur_mtu=$(cat "/sys/class/net/$IFACE/mtu" 2>/dev/null || echo "$MTU_VAL")
         max_pl=$((cur_mtu - 28))
         res ok "$IFACE has $SELF_IP (mtu $cur_mtu)"
-        if ! ip -d link show "$IFACE" 2>/dev/null | grep -q "remote $REMOTE_IP"; then
+        if [[ $LINK_TYPE == icmp ]]; then
+            [[ -e /dev/net/tun ]] && res ok "/dev/net/tun available" || res bad "/dev/net/tun missing"
+        elif ! ip -d link show "$IFACE" 2>/dev/null | grep -q "remote $REMOTE_IP"; then
             res warn "$IFACE does not point at remote $REMOTE_IP (wrong peer IP, or the link type differs from the other server)"
         fi
         # Check exact route to PEER_IP (catches overlapping DC/VPN/Docker routes)
@@ -4996,6 +5389,9 @@ update_ports() {
 
 restart_services() {
     load_conf || { err "Not configured yet."; return 1; }
+    if [[ $LINK_TYPE == icmp ]]; then
+        systemctl restart "$ICMP_SVC"
+    fi
     systemctl restart "$LINK_SVC"
     if uses_xfrm_nat && [[ ${XFRM_NATT:-1} == 1 ]]; then
         systemctl restart "$NATT_SVC"
@@ -5034,8 +5430,8 @@ uninstall_all() {
     echo
     warn "This removes the tunnel, services, firewall rules and config of THIS tunnel only."
     ask_yn "Really uninstall?" n || return 0
-    systemctl stop "$BACKHAUL_SVC" "$FRP_SVC" "$LEGACY_FRP_SVC" "$NATT_SVC" "$LINK_SVC" >/dev/null 2>&1
-    systemctl disable "$BACKHAUL_SVC" "$FRP_SVC" "$LEGACY_FRP_SVC" "$NATT_SVC" "$LINK_SVC" >/dev/null 2>&1
+    systemctl stop "$BACKHAUL_SVC" "$FRP_SVC" "$LEGACY_FRP_SVC" "$NATT_SVC" "$LINK_SVC" "$ICMP_SVC" >/dev/null 2>&1
+    systemctl disable "$BACKHAUL_SVC" "$FRP_SVC" "$LEGACY_FRP_SVC" "$NATT_SVC" "$LINK_SVC" "$ICMP_SVC" >/dev/null 2>&1
     for b in "$BACKHAUL_BIN" "$FRPS_BIN" "$FRPC_BIN" "$LEGACY_FRPS_BIN" "$LEGACY_FRPC_BIN"; do
         pkill -f -- "$b -c $CONFIG_DIR/" 2>/dev/null
     done
@@ -5060,11 +5456,12 @@ uninstall_all() {
             done < <(ip6tables -t "$t" -S 2>/dev/null | grep -E -- "--comment \"?(BHGT|BHTEST)\"?( |$)")
         fi
     done
-    rm -f "$UNIT_DIR/$BACKHAUL_SVC" "$UNIT_DIR/$FRP_SVC" "$UNIT_DIR/$LEGACY_FRP_SVC" "$UNIT_DIR/$NATT_SVC" "$UNIT_DIR/$LINK_SVC"
+    rm -f "$UNIT_DIR/$BACKHAUL_SVC" "$UNIT_DIR/$FRP_SVC" "$UNIT_DIR/$LEGACY_FRP_SVC" "$UNIT_DIR/$NATT_SVC" "$UNIT_DIR/$ICMP_SVC" "$UNIT_DIR/$LINK_SVC"
     systemctl daemon-reload
     ip link del gretun1 2>/dev/null
     ip link del gretap1 2>/dev/null
     ip link del ipip1 2>/dev/null
+    ip link del icmp1 2>/dev/null
     rm -rf "$CONFIG_DIR"
     rm -f "$BACKHAUL_BIN" "$FRPS_BIN" "$FRPC_BIN" "$LEGACY_FRPS_BIN" "$LEGACY_FRPC_BIN"
     ok "Tunnel, services and firewall rules removed (the shared $LEGACY_BIN, if any, was not touched)."
@@ -5075,7 +5472,7 @@ main_menu() {
     while true; do
         clear
         echo -e "${CYAN}========================================================${NC}"
-        echo -e "${GREEN}   GRE/GRETAP/IPIP/Direct + Backhaul/FRP Manager v$VERSION  ${NC}"
+        echo -e "${GREEN}   GRE/GRETAP/IPIP/ICMP/Direct + Backhaul/FRP v$VERSION  ${NC}"
         if load_conf 2>/dev/null; then
             echo -e "${CYAN}   Active: $ROLE | $CORE_NAME | $LINK_LABEL | $PROTO/$PROFILE | $SELF_IP${NC}"
         else
