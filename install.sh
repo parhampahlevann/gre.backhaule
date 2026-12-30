@@ -1,6 +1,6 @@
 #!/bin/bash
 # ==============================================================================
-# GRE / GRETAP / IPIP / ICMP / Direct + Backhaul/FRP  Reverse Tunnel Manager  v6.8
+# GRE / GRETAP / IPIP / ICMP / Direct + Backhaul/FRP  Reverse Tunnel Manager  v6.9
 #
 #   Iran  server : TUN_IR_IP   <== GRE, GRETAP, IPIP, ICMP or Direct (MTU/MSS fixed in L2/L3 tunnels) ==>   Kharej client : TUN_KH_IP
 #
@@ -9,6 +9,18 @@
 #        -> core control + data channels travel INSIDE the GRE/GRETAP/IPIP/ICMP link, or straight
 #           over the public IP when Direct mode is used
 #        -> core client on Kharej -> 127.0.0.1:TARGET_PORT on the Kharej box
+#
+# Added in v6.9
+#   1. Added `tun-ipx-bip` (TUN + IPX + BIP) protocol on BOTH Backhaul (16 total) and FRP (13 total):
+#      - Exact pipeline: main -> PacketManipulator -> RawSocket (IP_HDRINCL=1) -> BPF ->
+#        PacketBuilder (IPv4 ver=4, IHL=5, proto=58/0x3A BIP, total_len=payload+20, RFC 1071 cksum) ->
+#        sendmmsg(2) batched TX (with sendto fallback) -> AF_PACKET RX + classic BPF
+#        (ethertype == 0x0800 && ip[9] == 58 && ip.src == remoteIP) -> PacketDecap (strip IHL + L2 pad) ->
+#        crypto (Blake2b-CTR + 96-bit keyed MAC + anti-replay, optional) -> health service (/run/bhgt-ipx-health.json).
+#      - Creates Layer-3 TUN `ipx1` (default 10.201.0.1/30 <-> 10.201.0.2/30) and runs Backhaul/FRP
+#        real `tcp` transport strictly inside `ipx1`.
+#      - Warns & diagnoses when upstream ISP/DC drops IPv4 protocol 58 (0x3A = BIP), and allows
+#        overriding BIP_PROTO if needed. Integrated into Status, Diagnose, and Test connections (29 protocols).
 #
 # Added in v6.8
 #   1. Added ICMP tunnel link type (`icmp`) alongside `gre`, `gretap`, `ipip`, and `direct`:
@@ -121,7 +133,7 @@
 #      when entering FRP ports on Kharej.
 # ==============================================================================
 
-VERSION="6.8"
+VERSION="6.9"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -135,9 +147,24 @@ LAST_BENCH_FILE="$CONFIG_DIR/last_bench.conf"
 LAST_BENCH_REPORT="$CONFIG_DIR/last_bench_report.txt"
 CTL_SH="$CONFIG_DIR/gretap-ctl.sh"
 ICMP_PY="$CONFIG_DIR/icmp-tun.py"
+IPX_PY="$CONFIG_DIR/ipx-bip.py"
 NATT_PY="$CONFIG_DIR/xfrm-natt.py"
+IPX_HEALTH_FILE="/run/bhgt-ipx-health.json"
+IPX_IFACE="ipx1"
 XFRM_STATE_FILE="/run/bhgt-xfrm-state.conf"
 XFRM_REQID="10047"
+BIP_PROTO=${BIP_PROTO:-58}
+IPX_IFACE="ipx1"
+IPX_IR_IP=${IPX_IR_IP:-10.201.0.1}
+IPX_KH_IP=${IPX_KH_IP:-10.201.0.2}
+IPX_PFX=${IPX_PFX:-30}
+if [[ $ROLE == iran ]]; then
+    IPX_SELF_IP="$IPX_IR_IP"
+    IPX_PEER_IP="$IPX_KH_IP"
+else
+    IPX_SELF_IP="$IPX_KH_IP"
+    IPX_PEER_IP="$IPX_IR_IP"
+fi
 TLS_CERT="$CONFIG_DIR/server.crt"
 TLS_KEY="$CONFIG_DIR/server.key"
 
@@ -163,6 +190,7 @@ BACKHAUL_ARM64_URL="https://github.com/user-attachments/files/36917546/backhaul_
 UNIT_DIR="/etc/systemd/system"
 LINK_SVC="gretap-tunnel.service"
 ICMP_SVC="icmp-tun.service"
+IPX_SVC="ipx-bip.service"
 NATT_SVC="xfrm-natt.service"
 BACKHAUL_SVC="backhaul-tunnel.service"
 FRP_SVC="frp-tunnel.service"
@@ -183,12 +211,12 @@ IPSET_PFX=("30"       "27"            "30"          "30"            "30"        
 # tunnel cores
 CORES=(backhaul frp)
 CORE_DESCS=(
-    "Backhaul (v0.7.2-enhanced3) - 15 protocols incl. tls/tlsmux/quic/kcp/h2/h2c/tspu/tcp-xfrm-nat (recommended)"
-    "FRP v$FRP_VERSION (anti-DPI) - fast reverse proxy + tls-frag/stealth/wss-stealth/obfs-kcp/quic-h3/tcp-xfrm-nat"
+    "Backhaul (v0.7.2-enhanced3) - 16 protocols incl. tls/tlsmux/quic/kcp/h2/h2c/tspu/tcp-xfrm-nat/tun-ipx-bip (recommended)"
+    "FRP v$FRP_VERSION (anti-DPI) - fast reverse proxy + tls-frag/stealth/wss-stealth/obfs-kcp/quic-h3/tcp-xfrm-nat/tun-ipx-bip"
 )
 
-# Backhaul transports (v0.7.2-enhanced3: 7 legacy + 7 new + kernel tcp-xfrm-nat)
-BACKHAUL_PROTOS=(tcp tcpmux udp ws wsmux wss wssmux tls tlsmux quic kcp h2 h2c tspu tcp-xfrm-nat)
+# Backhaul transports (v0.7.2-enhanced3: 7 legacy + 7 new + kernel tcp-xfrm-nat + tun-ipx-bip)
+BACKHAUL_PROTOS=(tcp tcpmux udp ws wsmux wss wssmux tls tlsmux quic kcp h2 h2c tspu tcp-xfrm-nat tun-ipx-bip)
 BACKHAUL_PROTO_DESCS=(
     "plain TCP: lowest overhead, fastest in most cases (recommended)"
     "TCP + multiplexing: many small connections over few sockets"
@@ -205,10 +233,11 @@ BACKHAUL_PROTO_DESCS=(
     "[NEW] HTTP/2 cleartext (behind TLS-terminating proxy)"
     "[NEW] Anti-TSPU 2026 (TLS + Fake TTL 3 + MultiSplit + Disorder)"
     "[XFRM] TCP + Linux kernel XFRM (IPsec ESP AES-256-GCM) + NAT-T (UDP encap) / NAT safe"
+    "[IPX] TUN + IPX + BIP (IPv4 proto 58/0x3A, RawSocket IP_HDRINCL, sendmmsg, AF_PACKET+BPF, crypto, health)"
 )
 
-# FRP transports (legacy + custom anti-DPI v0.61.1 transports + kernel tcp-xfrm-nat)
-FRP_PROTOS=(tcp kcp quic websocket wss tls-frag stealth wss-stealth obfs-kcp quic-h3 quic-h3-obfs tcp-xfrm-nat)
+# FRP transports (legacy + custom anti-DPI v0.61.1 transports + kernel tcp-xfrm-nat + tun-ipx-bip)
+FRP_PROTOS=(tcp kcp quic websocket wss tls-frag stealth wss-stealth obfs-kcp quic-h3 quic-h3-obfs tcp-xfrm-nat tun-ipx-bip)
 FRP_PROTO_DESCS=(
     "plain TCP: lowest overhead, fastest in most cases (TLS is on by default)"
     "KCP: tuned low-latency UDP, good on lossy links"
@@ -222,6 +251,7 @@ FRP_PROTO_DESCS=(
     "[Anti-DPI] QUIC-H3: high-BDP UDP with HTTP/3 ('h3') ALPN mimicry"
     "[Anti-DPI] QUIC-H3 Obfs: QUIC-H3 wrapped in XChaCha20-Poly1305 UDP masking"
     "[XFRM] TCP + Linux kernel XFRM (IPsec ESP AES-256-GCM) + NAT-T (UDP encap) / NAT safe"
+    "[IPX] TUN + IPX + BIP (IPv4 proto 58/0x3A, RawSocket IP_HDRINCL, sendmmsg, AF_PACKET+BPF, crypto, health)"
 )
 
 # connection profiles (must be the same on both servers, same menu for either core)
@@ -370,6 +400,9 @@ valid_opt_bh_pool()    { [[ -z $1 ]] || valid_bh_pool "$1"; }
 valid_bench_mb()       { [[ $1 =~ ^[0-9]{1,3}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 200 )); }
 valid_bench_pings()    { [[ $1 =~ ^[0-9]{1,2}$ ]] && (( 10#$1 >= 3 && 10#$1 <= 50 )); }
 valid_bench_secs()     { [[ $1 =~ ^[0-9]+(\.[0-9]+)?$ ]] && python3 -c 'import sys; v=float(sys.argv[1]); sys.exit(0 if 1.0 <= v <= 15.0 else 1)' "$1" 2>/dev/null; }
+valid_ip_proto()       { [[ $1 =~ ^[0-9]{1,3}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 254 )); }
+valid_ip_ttl()         { [[ $1 =~ ^[0-9]{1,3}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 255 )); }
+valid_ipx_batch()      { [[ $1 =~ ^[0-9]{1,2}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 64 )); }
 strip_brackets()       { local s=${1//[[:space:]]/}; s=${s//\[/}; s=${s//\]/}; echo "$s"; }
 MENU_MAX=1
 valid_menu()      { [[ $1 =~ ^[0-9]{1,2}$ ]] && (( 10#$1 >= 1 && 10#$1 <= MENU_MAX )); }
@@ -481,15 +514,39 @@ bh_supports_sni() {
 }
 
 bh_supports_accept_udp() {
-    [[ $CORE == backhaul && ( $PROTO == tcp || $PROTO == tcp-xfrm-nat || $PROTO == tls || $PROTO == tspu ) ]]
+    [[ $CORE == backhaul && ( $PROTO == tcp || $PROTO == tcp-xfrm-nat || $PROTO == tun-ipx-bip || $PROTO == tls || $PROTO == tspu ) ]]
 }
 
 bh_supports_allow_any_ip() {
-    [[ $CORE == backhaul && ( $PROTO == tcp || $PROTO == tcp-xfrm-nat || $PROTO == tcpmux || $PROTO == tls || $PROTO == tlsmux || $PROTO == tspu ) ]]
+    [[ $CORE == backhaul && ( $PROTO == tcp || $PROTO == tcp-xfrm-nat || $PROTO == tun-ipx-bip || $PROTO == tcpmux || $PROTO == tls || $PROTO == tlsmux || $PROTO == tspu ) ]]
 }
 
 uses_xfrm_nat() {
     [[ $PROTO == tcp-xfrm-nat ]]
+}
+
+uses_ipx_bip() {
+    [[ $PROTO == tun-ipx-bip ]]
+}
+
+ctrl_bind_ip() {
+    if uses_ipx_bip; then
+        echo "${IPX_IR_IP:-10.201.0.1}"
+    else
+        echo "${TUN_IR_IP:-}"
+    fi
+}
+
+ctrl_peer_ip() {
+    if uses_ipx_bip; then
+        if [[ $ROLE == iran ]]; then
+            echo "${IPX_KH_IP:-10.201.0.2}"
+        else
+            echo "${IPX_IR_IP:-10.201.0.1}"
+        fi
+    else
+        echo "${PEER_IP:-}"
+    fi
 }
 
 # does this FRP protocol run its main listener on a dedicated TCP bind port
@@ -518,6 +575,7 @@ frp_client_protocol() {
     case $PROTO in
         quic-h3-obfs) echo "quic-h3" ;;
         tcp-xfrm-nat) echo "tcp" ;;
+        tun-ipx-bip)  echo "tcp" ;;
         *)            echo "$PROTO" ;;
     esac
 }
@@ -561,13 +619,14 @@ parse_ports() {
 listener_conflicts() { # proto port [any|bind]
     local flags="-ltnpH" scope=${3:-bind}
     [[ $1 == udp ]] && flags="-lunpH"
-    local laddr proc tun_ir_br host
-    tun_ir_br=$(bracket_addr "${TUN_IR_IP:-}")
+    local laddr proc tun_ir_br host bind_ip
+    bind_ip=$(ctrl_bind_ip)
+    tun_ir_br=$(bracket_addr "$bind_ip")
     ss $flags "sport = :$2" 2>/dev/null | while read -r _ _ _ laddr _ proc; do
         host=${laddr%:*}
         if [[ $scope != any ]]; then
             case $host in
-                "*"|0.0.0.0|"[::]"|"::"|"$TUN_IR_IP"|"$tun_ir_br") ;;
+                "*"|0.0.0.0|"[::]"|"::"|"$bind_ip"|"$tun_ir_br") ;;
                 *) continue ;;
             esac
         fi
@@ -827,6 +886,14 @@ save_conf() {
         printf 'XFRM_NATT_PORT=%q\n'       "${XFRM_NATT_PORT:-4500}"
         printf 'ICMP_MODE=%q\n'            "${ICMP_MODE:-client-server}"
         printf 'ICMP_KEY=%q\n'             "${ICMP_KEY:-}"
+        printf 'BIP_PROTO=%q\n'            "${BIP_PROTO:-58}"
+        printf 'IPX_TTL=%q\n'              "${IPX_TTL:-64}"
+        printf 'IPX_CRYPTO=%q\n'           "${IPX_CRYPTO:-1}"
+        printf 'IPX_KEY=%q\n'              "${IPX_KEY:-}"
+        printf 'IPX_BATCH=%q\n'            "${IPX_BATCH:-16}"
+        printf 'IPX_IR_IP=%q\n'            "${IPX_IR_IP:-10.201.0.1}"
+        printf 'IPX_KH_IP=%q\n'            "${IPX_KH_IP:-10.201.0.2}"
+        printf 'IPX_PFX=%q\n'              "${IPX_PFX:-30}"
     } > "$CONF_FILE"
 }
 
@@ -884,6 +951,14 @@ load_conf() {
     XFRM_NATT_PORT=${XFRM_NATT_PORT:-4500}
     ICMP_MODE=${ICMP_MODE:-client-server}
     ICMP_KEY=${ICMP_KEY:-}
+    BIP_PROTO=${BIP_PROTO:-58}
+    IPX_TTL=${IPX_TTL:-64}
+    IPX_CRYPTO=${IPX_CRYPTO:-1}
+    IPX_KEY=${IPX_KEY:-}
+    IPX_BATCH=${IPX_BATCH:-16}
+    IPX_IR_IP=${IPX_IR_IP:-10.201.0.1}
+    IPX_KH_IP=${IPX_KH_IP:-10.201.0.2}
+    IPX_PFX=${IPX_PFX:-30}
     LOCAL_IP=$(canon_ip "${LOCAL_IP:-}")
     REMOTE_IP=$(canon_ip "${REMOTE_IP:-}")
     TUN_IR_IP=$(canon_ip "$TUN_IR_IP")
@@ -900,8 +975,9 @@ load_conf() {
 # core configuration files (always regenerated from tunnel.conf)
 # ------------------------------------------------------------------------------
 write_backhaul_conf() {
-    local m pub tgt fwd_br mux_ver mux_recv mux_stream eff_pool is_default=0 bh_proto="$PROTO"
-    [[ $PROTO == tcp-xfrm-nat ]] && bh_proto="tcp"
+    local m pub tgt fwd_br mux_ver mux_recv mux_stream eff_pool is_default=0 bh_proto="$PROTO" bh_ctrl_ip
+    [[ $PROTO == tcp-xfrm-nat || $PROTO == tun-ipx-bip ]] && bh_proto="tcp"
+    bh_ctrl_ip=$(ctrl_bind_ip)
     [[ ${PROFILE:-balance} == default ]] && is_default=1
     fwd_br=$(bracket_addr "${FWD_BIND_IP:-0.0.0.0}")
     mux_ver=${BH_MUX_VERSION:-2}
@@ -926,7 +1002,7 @@ write_backhaul_conf() {
     {
         if [[ $ROLE == iran ]]; then
             echo "[server]"
-            echo "bind_addr = \"$(bracket_addr "$TUN_IR_IP"):$CTRL_PORT\""
+            echo "bind_addr = \"$(bracket_addr "$bh_ctrl_ip"):$CTRL_PORT\""
             echo "transport = \"$bh_proto\""
             if [[ ${ACCEPT_UDP:-0} == 1 ]] && bh_supports_accept_udp; then echo "accept_udp = true"; fi
             if [[ ${BH_ALLOW_ANY_IP:-0} == 1 ]] && bh_supports_allow_any_ip; then echo "allow_any_source_ip = true"; fi
@@ -981,7 +1057,7 @@ write_backhaul_conf() {
             echo "]"
         else
             echo "[client]"
-            echo "remote_addr = \"$(bracket_addr "$TUN_IR_IP"):$CTRL_PORT\""
+            echo "remote_addr = \"$(bracket_addr "$bh_ctrl_ip"):$CTRL_PORT\""
             echo "transport = \"$bh_proto\""
             echo "token = \"$TOKEN\""
             [[ -n $eff_pool ]] && echo "connection_pool = $eff_pool"
@@ -1042,13 +1118,14 @@ write_backhaul_conf() {
 # When PROFILE=default, all profile tuning keys (heartbeat*, poolCount, tcpMux)
 # are omitted so frps/frpc run directly with FRP's built-in defaults.
 write_frp_conf() {
-    local m pub tgt eff_obfs cli_proto is_default=0
+    local m pub tgt eff_obfs cli_proto is_default=0 frp_ctrl_ip
     [[ ${PROFILE:-balance} == default ]] && is_default=1
     eff_obfs=${OBFS_KEY:-$TOKEN}
     cli_proto=$(frp_client_protocol)
+    frp_ctrl_ip=$(ctrl_bind_ip)
     {
         if [[ $ROLE == iran ]]; then
-            echo "bindAddr = \"$TUN_IR_IP\""
+            echo "bindAddr = \"$frp_ctrl_ip\""
             if frp_uses_dedicated_tcp_port; then
                 ensure_frp_aux_port
                 echo "bindPort = $FRP_AUX_PORT"
@@ -1092,7 +1169,7 @@ write_frp_conf() {
                 echo "]"
             fi
         else
-            echo "serverAddr = \"$TUN_IR_IP\""
+            echo "serverAddr = \"$frp_ctrl_ip\""
             echo "serverPort = $CTRL_PORT"
             echo "transport.protocol = \"$cli_proto\""
             if (( is_default == 0 )); then
@@ -1163,6 +1240,647 @@ write_core_conf() {
         frp) write_frp_conf ;;
         *)   write_backhaul_conf ;;
     esac
+}
+
+# TUN + IPX + BIP daemon:
+#   main -> PacketManipulator -> RawSocket (IP_HDRINCL=1) -> BPF -> PacketBuilder (IPv4 proto 58/0x3A + RFC 1071 cksum)
+#        -> sendmmsg(2) -> AF_PACKET RX + classic BPF -> PacketDecap (strip IHL) -> crypto -> health service
+write_ipx_helper() { # [optional output path]
+    local out=${1:-$IPX_PY}
+    mkdir -p "$(dirname "$out")"
+    cat <<'IPX_EOF' > "$out"
+#!/usr/bin/env python3
+import argparse
+import ctypes
+import fcntl
+import hashlib
+import hmac
+import json
+import os
+import re
+import selectors
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+TUNSETIFF = 0x400454ca
+IFF_TUN = 0x0001
+IFF_NO_PI = 0x1000
+SOL_SOCKET = 1
+SO_ATTACH_FILTER = 26
+
+MAGIC = b"BIP1"
+PTYPE_DATA = 0x01
+PTYPE_PING = 0x02
+PTYPE_PONG = 0x03
+FLAG_ENC = 0x01
+HDR_LEN = 16
+TAG_LEN = 12
+
+
+# -------- Classic BPF structs (Linux <linux/filter.h>) --------
+class SockFilter(ctypes.Structure):
+    _fields_ = [
+        ("code", ctypes.c_uint16),
+        ("jt", ctypes.c_uint8),
+        ("jf", ctypes.c_uint8),
+        ("k", ctypes.c_uint32),
+    ]
+
+
+class SockFprog(ctypes.Structure):
+    _fields_ = [
+        ("len", ctypes.c_uint16),
+        ("filter", ctypes.POINTER(SockFilter)),
+    ]
+
+
+# -------- Linux 64-bit (LP64) sendmmsg structs --------
+class SockAddrIn(ctypes.Structure):
+    _fields_ = [
+        ("sin_family", ctypes.c_uint16),
+        ("sin_port", ctypes.c_uint16),
+        ("sin_addr", ctypes.c_ubyte * 4),
+        ("sin_zero", ctypes.c_char * 8),
+    ]
+
+
+class Iovec(ctypes.Structure):
+    _fields_ = [
+        ("iov_base", ctypes.c_void_p),
+        ("iov_len", ctypes.c_size_t),
+    ]
+
+
+class Msghdr(ctypes.Structure):
+    _fields_ = [
+        ("msg_name", ctypes.c_void_p),
+        ("msg_namelen", ctypes.c_uint32),
+        ("msg_iov", ctypes.POINTER(Iovec)),
+        ("msg_iovlen", ctypes.c_size_t),
+        ("msg_control", ctypes.c_void_p),
+        ("msg_controllen", ctypes.c_size_t),
+        ("msg_flags", ctypes.c_int),
+    ]
+
+
+class Mmsghdr(ctypes.Structure):
+    _fields_ = [
+        ("msg_hdr", Msghdr),
+        ("msg_len", ctypes.c_uint32),
+    ]
+
+
+def rfc1071_checksum(data):
+    if len(data) & 1:
+        data = data + b"\x00"
+    s = sum(struct.unpack("!%dH" % (len(data) // 2), data))
+    while s >> 16:
+        s = (s & 0xFFFF) + (s >> 16)
+    return (~s) & 0xFFFF
+
+
+def run_quiet(cmd):
+    try:
+        return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5)
+    except Exception:
+        return None
+
+
+def detect_egress(remote_ip):
+    phys_if = ""
+    phys_src = ""
+    r = run_quiet(["ip", "-4", "route", "get", remote_ip])
+    if r and r.stdout:
+        m_dev = re.search(r"\bdev\s+(\S+)", r.stdout)
+        m_src = re.search(r"\bsrc\s+([0-9.]+)", r.stdout)
+        if m_dev:
+            phys_if = m_dev.group(1)
+        if m_src:
+            phys_src = m_src.group(1)
+    return phys_if, phys_src
+
+
+def iface_l2_len(ifname):
+    try:
+        with open("/sys/class/net/%s/type" % ifname, "r", encoding="ascii") as f:
+            arp_type = f.read().strip()
+        # ARPHRD_ETHER == 1 -> 14-byte Ethernet header; L3 tunnels/TUN -> 0 bytes
+        return 14 if arp_type == "1" else 0
+    except Exception:
+        return 14
+
+
+class CryptoLayer:
+    def __init__(self, key_str, enabled):
+        self.enabled = bool(enabled)
+        self.enc_key = hashlib.sha256(("IPX|ENC|" + key_str).encode("utf-8")).digest()
+        self.mac_key = hashlib.sha256(("IPX|MAC|" + key_str).encode("utf-8")).digest()
+        cid_bytes = hashlib.sha256(("IPX|CID|" + key_str).encode("utf-8")).digest()
+        self.chan_id = struct.unpack("!H", cid_bytes[:2])[0] or 0xB158
+        self.max_seq = 0
+        self.window = 0
+        self.last_valid_ts = 0.0
+        self.auth_fail = 0
+        self.replay_drop = 0
+
+    @staticmethod
+    def _xor_stream(data, key, nonce16):
+        n = len(data)
+        if n == 0:
+            return b""
+        ks = bytearray()
+        blk = 0
+        while len(ks) < n:
+            ks.extend(hashlib.blake2b(nonce16 + struct.pack("!I", blk), digest_size=64, key=key).digest())
+            blk += 1
+        a = int.from_bytes(data, "big")
+        b = int.from_bytes(bytes(ks[:n]), "big")
+        return (a ^ b).to_bytes(n, "big")
+
+    def seal(self, dir_out, ptype, seq, payload):
+        salt = os.urandom(4)
+        flags = FLAG_ENC if self.enabled else 0
+        hdr = MAGIC + struct.pack("!BBHI4s", dir_out | ptype, flags, self.chan_id, seq & 0xFFFFFFFF, salt)
+        if not self.enabled:
+            return hdr + payload
+        nonce16 = hdr[4:16] + b"\x00\x00\x00\x00"
+        ct = self._xor_stream(payload, self.enc_key, nonce16)
+        tag = hashlib.blake2b(hdr + ct, digest_size=TAG_LEN, key=self.mac_key).digest()
+        return hdr + ct + tag
+
+    def open(self, dir_in, frame, now):
+        if len(frame) < HDR_LEN:
+            return None
+        if frame[:4] != MAGIC:
+            return None
+        dirtype, flags, cid, seq, _salt = struct.unpack("!BBHI4s", frame[4:HDR_LEN])
+        if cid != self.chan_id or (dirtype & 0xF0) != dir_in:
+            return None
+        ptype = dirtype & 0x0F
+        is_enc = bool(flags & FLAG_ENC)
+        if is_enc != self.enabled:
+            self.auth_fail += 1
+            return None
+        if is_enc:
+            if len(frame) < HDR_LEN + TAG_LEN:
+                self.auth_fail += 1
+                return None
+            body = frame[:-TAG_LEN]
+            tag = frame[-TAG_LEN:]
+            exp = hashlib.blake2b(body, digest_size=TAG_LEN, key=self.mac_key).digest()
+            if not hmac.compare_digest(tag, exp):
+                self.auth_fail += 1
+                return None
+            ct = body[HDR_LEN:]
+            nonce16 = frame[4:16] + b"\x00\x00\x00\x00"
+            payload = self._xor_stream(ct, self.enc_key, nonce16)
+        else:
+            payload = frame[HDR_LEN:]
+
+        # Anti-replay 64-packet sliding window (auto-resets on peer restart ping or >10s idle).
+        if (ptype == PTYPE_PING and seq <= 2) or (now - self.last_valid_ts > 10.0):
+            self.max_seq = seq
+            self.window = 1
+        elif seq > self.max_seq:
+            diff = seq - self.max_seq
+            if diff >= 64:
+                self.window = 1
+            else:
+                self.window = ((self.window << diff) | 1) & ((1 << 64) - 1)
+            self.max_seq = seq
+        else:
+            diff = self.max_seq - seq
+            if diff >= 64 or (self.window & (1 << diff)):
+                self.replay_drop += 1
+                return None
+            self.window |= (1 << diff)
+        self.last_valid_ts = now
+        return ptype, payload
+
+
+class PacketBuilder:
+    def __init__(self, src_bytes, dst_bytes, proto, ttl):
+        self.src_bytes = src_bytes
+        self.dst_bytes = dst_bytes
+        self.proto = proto & 0xFF
+        self.ttl = ttl & 0xFF
+        self.ip_id = 0
+
+    def build(self, payload):
+        self.ip_id = (self.ip_id + 1) & 0xFFFF
+        total_len = 20 + len(payload)
+        hdr0 = struct.pack(
+            "!BBHHHBBH4s4s",
+            0x45, 0, total_len, self.ip_id, 0,
+            self.ttl, self.proto, 0, self.src_bytes, self.dst_bytes,
+        )
+        ck = rfc1071_checksum(hdr0)
+        return hdr0[:10] + struct.pack("!H", ck) + hdr0[12:] + payload
+
+
+def decap_ipv4(frame, l2_len, expected_proto, expected_src_bytes):
+    if len(frame) < l2_len + 20:
+        return None
+    ver_ihl = frame[l2_len]
+    if (ver_ihl >> 4) != 4:
+        return None
+    ihl = (ver_ihl & 0x0F) * 4
+    if ihl < 20 or len(frame) < l2_len + ihl:
+        return None
+    if frame[l2_len + 9] != expected_proto:
+        return None
+    if frame[l2_len + 12:l2_len + 16] != expected_src_bytes:
+        return None
+    total_len = struct.unpack("!H", frame[l2_len + 2:l2_len + 4])[0]
+    if total_len < ihl or l2_len + total_len > len(frame):
+        return None
+    return frame[l2_len + ihl:l2_len + total_len]
+
+
+def attach_bip_bpf(rx_sock, l2_len, bip_proto, remote_u32):
+    if l2_len == 14:
+        # ethertype == 0x0800 && ip[9] == bip_proto && ip.src == remoteIP
+        insns = [
+            SockFilter(0x28, 0, 0, 12),          # ldh [12] EtherType
+            SockFilter(0x15, 0, 5, 0x0800),      # jeq #0x0800, +0, +5
+            SockFilter(0x30, 0, 0, 23),          # ldb [23] ip[9]
+            SockFilter(0x15, 0, 3, bip_proto),   # jeq #bip_proto, +0, +3
+            SockFilter(0x20, 0, 0, 26),          # ld  [26] ip.src
+            SockFilter(0x15, 0, 1, remote_u32),  # jeq #remoteIP, +0, +1
+            SockFilter(0x06, 0, 0, 65535),       # ret #65535
+            SockFilter(0x06, 0, 0, 0),           # ret #0
+        ]
+    else:
+        # L3 interface (no Ethernet header): version == 4 && ip[9] == bip_proto && ip.src == remoteIP
+        insns = [
+            SockFilter(0x30, 0, 0, 0),           # ldb [0] ver+ihl
+            SockFilter(0x54, 0, 0, 0xF0),        # and #0xF0
+            SockFilter(0x15, 0, 5, 0x40),        # jeq #0x40, +0, +5
+            SockFilter(0x30, 0, 0, 9),           # ldb [9] ip[9]
+            SockFilter(0x15, 0, 3, bip_proto),   # jeq #bip_proto, +0, +3
+            SockFilter(0x20, 0, 0, 12),          # ld  [12] ip.src
+            SockFilter(0x15, 0, 1, remote_u32),  # jeq #remoteIP, +0, +1
+            SockFilter(0x06, 0, 0, 65535),       # ret #65535
+            SockFilter(0x06, 0, 0, 0),           # ret #0
+        ]
+    arr = (SockFilter * len(insns))(*insns)
+    prog = SockFprog(len=len(insns), filter=ctypes.cast(arr, ctypes.POINTER(SockFilter)))
+    rx_sock.setsockopt(SOL_SOCKET, SO_ATTACH_FILTER, prog)
+    return arr, prog
+
+
+class RawSender:
+    def __init__(self, tx_sock, dst_bytes):
+        self.tx_sock = tx_sock
+        self.dst_addr = SockAddrIn()
+        self.dst_addr.sin_family = socket.AF_INET
+        self.dst_addr.sin_port = 0
+        ctypes.memmove(self.dst_addr.sin_addr, dst_bytes, 4)
+        self.dst_ip_str = socket.inet_ntop(socket.AF_INET, dst_bytes)
+        self.sendmmsg_fn = None
+        self.sendmmsg_ok = False
+        self.sendmmsg_calls = 0
+        self.sendto_calls = 0
+        if ctypes.sizeof(Msghdr) == 56 and ctypes.sizeof(Mmsghdr) == 64:
+            try:
+                libc = ctypes.CDLL("libc.so.6", use_errno=True)
+                fn = libc.sendmmsg
+                fn.argtypes = [ctypes.c_int, ctypes.POINTER(Mmsghdr), ctypes.c_uint, ctypes.c_int]
+                fn.restype = ctypes.c_int
+                self.sendmmsg_fn = fn
+                self.sendmmsg_ok = True
+            except Exception:
+                self.sendmmsg_fn = None
+                self.sendmmsg_ok = False
+
+    def send_batch(self, packets):
+        if not packets:
+            return 0, 0
+        tx_bytes = 0
+        if self.sendmmsg_fn is not None:
+            vlen = len(packets)
+            iovs = (Iovec * vlen)()
+            mmsgs = (Mmsghdr * vlen)()
+            bufs = []
+            name_ptr = ctypes.cast(ctypes.pointer(self.dst_addr), ctypes.c_void_p)
+            name_len = ctypes.sizeof(self.dst_addr)
+            for i, pkt in enumerate(packets):
+                buf = ctypes.create_string_buffer(pkt, len(pkt))
+                bufs.append(buf)
+                iovs[i].iov_base = ctypes.cast(buf, ctypes.c_void_p)
+                iovs[i].iov_len = len(pkt)
+                mmsgs[i].msg_hdr.msg_name = name_ptr
+                mmsgs[i].msg_hdr.msg_namelen = name_len
+                mmsgs[i].msg_hdr.msg_iov = ctypes.pointer(iovs[i])
+                mmsgs[i].msg_hdr.msg_iovlen = 1
+                mmsgs[i].msg_hdr.msg_control = None
+                mmsgs[i].msg_hdr.msg_controllen = 0
+                mmsgs[i].msg_hdr.msg_flags = 0
+                mmsgs[i].msg_len = 0
+            ret = self.sendmmsg_fn(self.tx_sock.fileno(), mmsgs, vlen, 0)
+            if ret >= 0:
+                self.sendmmsg_calls += 1
+                for i in range(ret):
+                    tx_bytes += mmsgs[i].msg_len
+                return ret, tx_bytes
+            err = ctypes.get_errno()
+            if err in (11, 105):  # EAGAIN / ENOBUFS
+                return 0, 0
+            # Unsupported syscall -> fall back cleanly to sendto
+            self.sendmmsg_fn = None
+            self.sendmmsg_ok = False
+
+        sent = 0
+        for pkt in packets:
+            try:
+                tx_bytes += self.tx_sock.sendto(pkt, (self.dst_ip_str, 0))
+                sent += 1
+                self.sendto_calls += 1
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+        return sent, tx_bytes
+
+
+def setup_tun(iface, self_ip, peer_ip, pfx, mtu, phys_if):
+    tun_fd = os.open("/dev/net/tun", os.O_RDWR)
+    ifr = struct.pack("16sH22x", iface.encode("ascii"), IFF_TUN | IFF_NO_PI)
+    fcntl.ioctl(tun_fd, TUNSETIFF, ifr)
+    run_quiet(["ip", "addr", "replace", "%s/%s" % (self_ip, pfx), "dev", iface])
+    run_quiet(["ip", "link", "set", "dev", iface, "mtu", str(mtu), "up"])
+    run_quiet(["ip", "route", "replace", "%s/32" % peer_ip, "dev", iface, "src", self_ip])
+    run_quiet(["sysctl", "-qw", "net.ipv4.ip_forward=1"])
+    run_quiet(["sysctl", "-qw", "net.ipv4.conf.all.rp_filter=0"])
+    run_quiet(["sysctl", "-qw", "net.ipv4.conf.default.rp_filter=0"])
+    run_quiet(["sysctl", "-qw", "net.ipv4.conf.%s.rp_filter=0" % iface])
+    if phys_if:
+        run_quiet(["sysctl", "-qw", "net.ipv4.conf.%s.rp_filter=0" % phys_if])
+    os.set_blocking(tun_fd, False)
+    return tun_fd
+
+
+def write_health(path, obj):
+    if not path:
+        return
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def main():
+    stop_flag = [False]
+
+    def _stop(_s, _f):
+        stop_flag[0] = True
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--role", required=True, choices=["iran", "kharej"])
+    ap.add_argument("--iface", required=True)
+    ap.add_argument("--local", required=True)
+    ap.add_argument("--remote", required=True)
+    ap.add_argument("--self-ip", required=True)
+    ap.add_argument("--peer-ip", required=True)
+    ap.add_argument("--pfx", required=True)
+    ap.add_argument("--mtu", required=True, type=int)
+    ap.add_argument("--bip-proto", type=int, default=58)
+    ap.add_argument("--ttl", type=int, default=64)
+    ap.add_argument("--crypto", type=int, default=1)
+    ap.add_argument("--key", required=True)
+    ap.add_argument("--batch", type=int, default=16)
+    ap.add_argument("--health-file", default="/run/bhgt-ipx-health.json")
+    args = ap.parse_args()
+
+    if ":" in args.local or ":" in args.remote:
+        print("ERROR: tun-ipx-bip builds IPv4 headers (ver=4, IHL=5, proto=%d) and requires IPv4 endpoints." % args.bip_proto, file=sys.stderr, flush=True)
+        return 1
+
+    phys_if, phys_src = detect_egress(args.remote)
+    if not phys_if:
+        print("ERROR: cannot determine egress interface for %s" % args.remote, file=sys.stderr, flush=True)
+        return 1
+    local_ep = phys_src if phys_src else args.local
+    if phys_src and phys_src != args.local:
+        print("WARN: using outbound src %s (1:1 NAT?) instead of %s for IPv4 PacketBuilder srcIP." % (phys_src, args.local), file=sys.stderr, flush=True)
+
+    src_bytes = socket.inet_pton(socket.AF_INET, local_ep)
+    dst_bytes = socket.inet_pton(socket.AF_INET, args.remote)
+    remote_u32 = struct.unpack("!I", dst_bytes)[0]
+    l2_len = iface_l2_len(phys_if)
+    bip_proto = max(1, min(254, args.bip_proto))
+    batch_lim = max(1, min(64, args.batch))
+
+    dir_out = 0x10 if args.role == "iran" else 0x20
+    dir_in = 0x20 if args.role == "iran" else 0x10
+
+    # RawSocket TX (IP_HDRINCL=1) + sendmmsg
+    tx_sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
+    tx_sock.setsockopt(socket.IPPROTO_IP, socket.IP_HDRINCL, 1)
+    try:
+        tx_sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4194304)
+    except OSError:
+        pass
+    tx_sock.setblocking(False)
+    sender = RawSender(tx_sock, dst_bytes)
+    builder = PacketBuilder(src_bytes, dst_bytes, bip_proto, args.ttl)
+    crypto = CryptoLayer(args.key, bool(args.crypto))
+
+    # AF_PACKET RX + classic BPF
+    rx_sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0003))
+    try:
+        rx_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4194304)
+    except OSError:
+        pass
+    rx_sock.bind((phys_if, 0))
+    bpf_attached = False
+    _bpf_keep = None
+    try:
+        _bpf_keep = attach_bip_bpf(rx_sock, l2_len, bip_proto, remote_u32)
+        bpf_attached = True
+    except OSError as e:
+        print("WARN: SO_ATTACH_FILTER failed (%s); falling back to user-space PacketDecap filtering." % e, file=sys.stderr, flush=True)
+    rx_sock.setblocking(False)
+
+    tun_fd = setup_tun(args.iface, args.self_ip, args.peer_ip, args.pfx, args.mtu, phys_if)
+    sel = selectors.DefaultSelector()
+    sel.register(tun_fd, selectors.EVENT_READ, "tun")
+    sel.register(rx_sock, selectors.EVENT_READ, "rx")
+
+    start_ts = time.monotonic()
+    last_ping_ts = 0.0
+    last_pong_ts = 0.0
+    last_rx_ts = 0.0
+    last_health_ts = 0.0
+    last_warn_ts = 0.0
+    rtt_ms = 0.0
+    tx_pkts = 0
+    rx_pkts = 0
+    tx_bytes = 0
+    rx_bytes = 0
+    tx_seq = 0
+    pending_tx = []
+
+    def enqueue(ptype, payload):
+        nonlocal tx_seq
+        tx_seq = (tx_seq + 1) & 0xFFFFFFFF
+        sealed = crypto.seal(dir_out, ptype, tx_seq, payload)
+        pending_tx.append(builder.build(sealed))
+
+    def flush_tx():
+        nonlocal tx_pkts, tx_bytes
+        while pending_tx:
+            chunk = pending_tx[:batch_lim]
+            del pending_tx[:batch_lim]
+            n_sent, b_sent = sender.send_batch(chunk)
+            tx_pkts += n_sent
+            tx_bytes += b_sent
+            if n_sent == 0:
+                break
+
+    print(
+        "INFO: tun-ipx-bip active iface=%s phys=%s l2_len=%d proto=%d(0x%02x) local=%s remote=%s crypto=%d bpf=%d sendmmsg=%d" % (
+            args.iface, phys_if, l2_len, bip_proto, bip_proto, local_ep, args.remote,
+            int(crypto.enabled), int(bpf_attached), int(sender.sendmmsg_ok),
+        ),
+        flush=True,
+    )
+
+    try:
+        while not stop_flag[0]:
+            now = time.monotonic()
+            if (now - last_ping_ts) >= 2.0:
+                last_ping_ts = now
+                enqueue(PTYPE_PING, struct.pack("!Q", int(now * 1000.0)))
+                flush_tx()
+
+            events = sel.select(timeout=0.05)
+            now = time.monotonic()
+            for key, _ in events:
+                if key.data == "tun":
+                    for _ in range(batch_lim * 2):
+                        try:
+                            pkt = os.read(tun_fd, 65535)
+                        except BlockingIOError:
+                            break
+                        except OSError:
+                            stop_flag[0] = True
+                            break
+                        if not pkt:
+                            break
+                        if len(pkt) < 20 or (pkt[0] >> 4) != 4:
+                            continue
+                        enqueue(PTYPE_DATA, pkt)
+                        if len(pending_tx) >= batch_lim:
+                            flush_tx()
+                    flush_tx()
+                else:
+                    for _ in range(64):
+                        try:
+                            frame = rx_sock.recv(65535)
+                        except BlockingIOError:
+                            break
+                        except OSError:
+                            break
+                        bip_payload = decap_ipv4(frame, l2_len, bip_proto, dst_bytes)
+                        if bip_payload is None:
+                            continue
+                        opened = crypto.open(dir_in, bip_payload, now)
+                        if opened is None:
+                            continue
+                        ptype, payload = opened
+                        rx_pkts += 1
+                        rx_bytes += len(frame)
+                        last_rx_ts = now
+                        if ptype == PTYPE_DATA:
+                            if len(payload) >= 20:
+                                try:
+                                    os.write(tun_fd, payload)
+                                except BlockingIOError:
+                                    pass
+                                except OSError:
+                                    pass
+                        elif ptype == PTYPE_PING and len(payload) == 8:
+                            enqueue(PTYPE_PONG, payload)
+                            flush_tx()
+                        elif ptype == PTYPE_PONG and len(payload) == 8:
+                            sent_ms = struct.unpack("!Q", payload)[0]
+                            cur_ms = int(now * 1000.0)
+                            if cur_ms >= sent_ms:
+                                rtt_ms = float(cur_ms - sent_ms)
+                            last_pong_ts = now
+            flush_tx()
+
+            if (now - last_health_ts) >= 1.0:
+                last_health_ts = now
+                age = (now - last_rx_ts) if last_rx_ts > 0 else -1.0
+                if last_rx_ts > 0 and age < 8.0:
+                    state = "DEGRADED" if (rtt_ms > 500.0) else "UP"
+                    warn_msg = ""
+                elif tx_pkts >= 4 and rx_pkts == 0 and (now - start_ts) >= 8.0:
+                    state = "DOWN"
+                    warn_msg = "IPv4 proto %d (0x%02x) TX=%d RX=0 - upstream ISP/DC may be dropping proto %d" % (bip_proto, bip_proto, tx_pkts, bip_proto)
+                    if (now - last_warn_ts) >= 30.0:
+                        last_warn_ts = now
+                        print("WARN: " + warn_msg, flush=True)
+                else:
+                    state = "DOWN" if (now - start_ts) >= 8.0 else "STARTING"
+                    warn_msg = ""
+                write_health(args.health_file, {
+                    "state": state,
+                    "proto": bip_proto,
+                    "proto_hex": "0x%02x" % bip_proto,
+                    "iface": args.iface,
+                    "phys_if": phys_if,
+                    "l2_len": l2_len,
+                    "local_ep": local_ep,
+                    "remote_ep": args.remote,
+                    "rtt_ms": round(rtt_ms, 2),
+                    "tx_pkts": tx_pkts,
+                    "rx_pkts": rx_pkts,
+                    "tx_bytes": tx_bytes,
+                    "rx_bytes": rx_bytes,
+                    "auth_fail": crypto.auth_fail,
+                    "replay_drop": crypto.replay_drop,
+                    "crypto": int(crypto.enabled),
+                    "bpf_attached": int(bpf_attached),
+                    "sendmmsg_ok": int(sender.sendmmsg_ok),
+                    "sendmmsg_calls": sender.sendmmsg_calls,
+                    "sendto_calls": sender.sendto_calls,
+                    "last_rx_age_s": round(age, 1),
+                    "warning": warn_msg,
+                })
+    finally:
+        sel.close()
+        try:
+            os.close(tun_fd)
+        except Exception:
+            pass
+        try:
+            tx_sock.close()
+        except Exception:
+            pass
+        try:
+            rx_sock.close()
+        except Exception:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+IPX_EOF
+    chmod 755 "$out"
 }
 
 # lightweight Layer-3 TUN <-> raw ICMP/ICMPv6 Echo tunnel daemon (zero external binaries)
@@ -1537,6 +2255,18 @@ XFRM_NATT=${XFRM_NATT:-1}
 XFRM_NATT_PORT=${XFRM_NATT_PORT:-4500}
 XFRM_STATE_FILE="/run/bhgt-xfrm-state.conf"
 XFRM_REQID="10047"
+BIP_PROTO=${BIP_PROTO:-58}
+IPX_IFACE="ipx1"
+IPX_IR_IP=${IPX_IR_IP:-10.201.0.1}
+IPX_KH_IP=${IPX_KH_IP:-10.201.0.2}
+IPX_PFX=${IPX_PFX:-30}
+if [[ $ROLE == iran ]]; then
+    IPX_SELF_IP="$IPX_IR_IP"
+    IPX_PEER_IP="$IPX_KH_IP"
+else
+    IPX_SELF_IP="$IPX_KH_IP"
+    IPX_PEER_IP="$IPX_IR_IP"
+fi
 
 TAG="BHGT"
 if iptables -w 5 -L -n >/dev/null 2>&1; then IPT4=(iptables -w 5); else IPT4=(iptables); fi
@@ -1850,6 +2580,27 @@ apply_rules() {
         ipt_ensure nat OUTPUT -o "$IFACE" -j ACCEPT
     fi
 
+    # TUN + IPX + BIP firewall rules: outer IPv4 protocol (default 58 / 0x3A) + inner ipx1 interface
+    if [[ $PROTO == tun-ipx-bip ]]; then
+        local ipx_rem="$REMOTE_IP"
+        [[ $LINK_TYPE != direct ]] && ipx_rem="$PEER_IP"
+        ipt_ensure filter INPUT  -p "$BIP_PROTO" -s "$ipx_rem" -j ACCEPT
+        ipt_ensure filter OUTPUT -p "$BIP_PROTO" -d "$ipx_rem" -j ACCEPT
+        ipt_ensure filter INPUT   -i "$IPX_IFACE" -j ACCEPT
+        ipt_ensure filter OUTPUT  -o "$IPX_IFACE" -j ACCEPT
+        ipt_ensure filter FORWARD -i "$IPX_IFACE" -j ACCEPT
+        ipt_ensure filter FORWARD -o "$IPX_IFACE" -j ACCEPT
+        ipt_ensure mangle FORWARD -o "$IPX_IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$MSS_VAL"
+        ipt_ensure mangle FORWARD -i "$IPX_IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$MSS_VAL"
+        ipt_ensure mangle OUTPUT  -o "$IPX_IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$MSS_VAL"
+        ipt_ensure mangle INPUT   -i "$IPX_IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$MSS_VAL"
+        if [[ $ROLE == iran ]]; then
+            ipt_ensure nat PREROUTING -i "$IPX_IFACE" -j ACCEPT
+        else
+            ipt_ensure nat OUTPUT -o "$IPX_IFACE" -j ACCEPT
+        fi
+    fi
+
     # XFRM + NAT / NAT-T firewall, MSS clamp, and NAT exemptions for tcp-xfrm-nat
     if [[ $PROTO == tcp-xfrm-nat ]]; then
         xfrm_resolve_endpoints
@@ -2097,7 +2848,22 @@ case "$1" in
             # Wait briefly for IPv6 DAD (tentative -> ready) on boot before binding
             for _ in $(seq 1 15); do has_direct_self_ip && break; sleep 1; done
         fi
-        if [[ $ROLE == kharej ]]; then
+        if [[ $PROTO == tun-ipx-bip ]]; then
+            for _ in $(seq 1 20); do
+                ip -4 addr show dev "$IPX_IFACE" 2>/dev/null | grep -q "inet $IPX_SELF_IP/" && break
+                sleep 1
+            done
+            if ! ip -4 addr show dev "$IPX_IFACE" 2>/dev/null | grep -q "inet $IPX_SELF_IP/"; then
+                echo "ERROR: $IPX_IFACE has no $IPX_SELF_IP address (check: journalctl -u ipx-bip.service -n 20)" >&2
+                exit 1
+            fi
+            if [[ $ROLE == kharej ]]; then
+                for _ in $(seq 1 6); do
+                    ping -4 -c1 -W1 "$IPX_PEER_IP" >/dev/null 2>&1 && break
+                    sleep 1
+                done
+            fi
+        elif [[ $ROLE == kharej ]]; then
             tries=10
             [[ $LINK_TYPE == direct ]] && tries=3
             for _ in $(seq 1 "$tries"); do
@@ -2201,6 +2967,45 @@ EOF
         rm -f "$UNIT_DIR/$NATT_SVC" "$NATT_PY"
     fi
 
+    if uses_ipx_bip; then
+        write_ipx_helper "$IPX_PY"
+        local ipx_local="$LOCAL_IP" ipx_remote="$REMOTE_IP"
+        if [[ $LINK_TYPE != direct ]]; then
+            ipx_local="$SELF_IP"
+            ipx_remote="$PEER_IP"
+        fi
+        local ipx_self="${IPX_IR_IP:-10.201.0.1}" ipx_peer="${IPX_KH_IP:-10.201.0.2}"
+        if [[ $ROLE == kharej ]]; then
+            ipx_self="${IPX_KH_IP:-10.201.0.2}"
+            ipx_peer="${IPX_IR_IP:-10.201.0.1}"
+        fi
+        cat > "$UNIT_DIR/$IPX_SVC" <<EOF
+[Unit]
+Description=TUN + IPX + BIP daemon (IPv4 proto ${BIP_PROTO:-58}, RawSocket/BPF/sendmmsg)
+After=$LINK_SVC
+Requires=$LINK_SVC
+PartOf=$LINK_SVC
+
+[Service]
+Type=simple
+ExecStartPre=-/sbin/modprobe tun
+ExecStart=/usr/bin/python3 $IPX_PY --role $ROLE --iface $IPX_IFACE --local $ipx_local --remote $ipx_remote --self-ip $ipx_self --peer-ip $ipx_peer --pfx ${IPX_PFX:-30} --mtu $MTU_VAL --bip-proto ${BIP_PROTO:-58} --ttl ${IPX_TTL:-64} --crypto ${IPX_CRYPTO:-1} --key ${IPX_KEY:-$TOKEN} --batch ${IPX_BATCH:-16} --health-file $IPX_HEALTH_FILE
+Restart=always
+RestartSec=2
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        core_after="$LINK_SVC $IPX_SVC"
+        core_wants="Wants=$IPX_SVC"
+    else
+        systemctl stop "$IPX_SVC" >/dev/null 2>&1
+        systemctl disable "$IPX_SVC" >/dev/null 2>&1
+        rm -f "$UNIT_DIR/$IPX_SVC" "$IPX_PY" "$IPX_HEALTH_FILE"
+        ip link del "$IPX_IFACE" 2>/dev/null || true
+    fi
+
     cat > "$UNIT_DIR/$CORE_SVC" <<EOF
 [Unit]
 Description=$CORE_NAME reverse tunnel over $LINK_LABEL
@@ -2241,11 +3046,14 @@ EOF
     if uses_xfrm_nat && [[ ${XFRM_NATT:-1} == 1 ]]; then
         systemctl enable "$NATT_SVC" >/dev/null 2>&1
     fi
+    if uses_ipx_bip; then
+        systemctl enable "$IPX_SVC" >/dev/null 2>&1
+    fi
 }
 
 stop_services() {
     local b
-    systemctl stop "$BACKHAUL_SVC" "$FRP_SVC" "$LEGACY_FRP_SVC" "$NATT_SVC" "$LINK_SVC" "$ICMP_SVC" >/dev/null 2>&1
+    systemctl stop "$BACKHAUL_SVC" "$FRP_SVC" "$LEGACY_FRP_SVC" "$IPX_SVC" "$NATT_SVC" "$LINK_SVC" "$ICMP_SVC" >/dev/null 2>&1
     for b in "$BACKHAUL_BIN" "$FRPS_BIN" "$FRPC_BIN" "$LEGACY_FRPS_BIN" "$LEGACY_FRPC_BIN"; do
         pkill -f -- "$b -c $CONFIG_DIR/" 2>/dev/null
     done
@@ -2800,6 +3608,42 @@ configure_icmp_opts() {
     [[ -e /dev/net/tun ]] || warn "/dev/net/tun not found - kernel TUN support is required for ICMP tunnel."
 }
 
+configure_ipx_bip_opts() {
+    BIP_PROTO=58
+    IPX_TTL=64
+    IPX_CRYPTO=1
+    IPX_KEY=""
+    IPX_BATCH=16
+    IPX_IR_IP="10.201.0.1"
+    IPX_KH_IP="10.201.0.2"
+    IPX_PFX="30"
+    uses_ipx_bip || return 0
+    echo
+    info "TUN + IPX + BIP options (must match on both servers):"
+    if [[ $LINK_TYPE == direct && $IP_VER == 6 ]]; then
+        err "tun-ipx-bip builds IPv4 headers (ver=4, IHL=5, proto=58) - use IPv4 underlay (or stack inside GRE/GRETAP/IPIP/ICMP)."
+        return 1
+    fi
+    warn "Default BIP IPv4 protocol is 58 (0x3A). Some ISPs/datacenters drop IPv4 proto 58 (ICMPv6 number in IPv4)."
+    ask_valid BIP_PROTO "Outer IPv4 protocol number (58 = 0x3A BIP default)" "58" valid_ip_proto "Enter 1 to 254."
+    ask_valid IPX_TTL "Outer IPv4 TTL" "64" valid_ip_ttl "Enter 1 to 255."
+    if ask_yn "Enable IPX crypto (Blake2b-CTR + 96-bit MAC + anti-replay)?" y; then
+        IPX_CRYPTO=1
+        ask_valid IPX_KEY "IPX shared crypto key (Enter = reuse token)" "$TOKEN" valid_token "1-64 chars from: A-Z a-z 0-9 . _ ~ @ % + = -"
+    else
+        IPX_CRYPTO=0
+        IPX_KEY="$TOKEN"
+    fi
+    ask_valid IPX_BATCH "sendmmsg batch size (1-64)" "16" valid_ipx_batch "Enter 1 to 64."
+    ask_valid IPX_IR_IP "IPX TUN IPv4 for IRAN (ipx1)" "10.201.0.1" valid_ipv4 "Not a valid IPv4 address."
+    ask_valid IPX_KH_IP "IPX TUN IPv4 for KHAREJ (ipx1)" "10.201.0.2" valid_ipv4 "Not a valid IPv4 address."
+    if [[ $IPX_IR_IP == "$IPX_KH_IP" ]]; then
+        err "IPX Iran and Kharej IPs cannot be identical."
+        return 1
+    fi
+    [[ -e /dev/net/tun ]] || warn "/dev/net/tun not found - kernel TUN support is required for tun-ipx-bip."
+}
+
 configure_xfrm_nat_opts() {
     XFRM_KEY=""
     XFRM_NATT=1
@@ -2876,7 +3720,9 @@ print_summary() {
     if [[ $LINK_TYPE != direct ]]; then
         echo "  MTU/MSS   : $MTU_VAL / $MSS_VAL (fixed for IPv$IP_VER, same regardless of profile)"
     fi
-    if [[ $LINK_TYPE == direct ]]; then
+    if uses_ipx_bip; then
+        echo "  Control   : $(ctrl_bind_ip):$CTRL_PORT (inside $IPX_IFACE)"
+    elif [[ $LINK_TYPE == direct ]]; then
         echo "  Control   : $(bracket_addr "$TUN_IR_IP"):$CTRL_PORT"
     else
         echo "  Control   : $TUN_IR_IP:$CTRL_PORT (inside the tunnel)"
@@ -2914,6 +3760,9 @@ print_summary() {
         else
             echo "  XFRM/NAT  : ESP AES-256-GCM (mode transport, raw IP proto 50) + MSS clamp"
         fi
+    fi
+    if uses_ipx_bip; then
+        echo "  IPX/BIP   : $IPX_IFACE ($IPX_IR_IP <-> $IPX_KH_IP /$IPX_PFX) | IPv4 proto ${BIP_PROTO:-58} | TTL ${IPX_TTL:-64} | crypto=$([[ ${IPX_CRYPTO:-1} == 1 ]] && echo on || echo off) | sendmmsg batch=${IPX_BATCH:-16}"
     fi
     if [[ -n ${PORTS:-} ]]; then
         if [[ $ROLE == iran ]]; then
@@ -3005,6 +3854,7 @@ setup_tunnel() { # iran | kharej
     configure_backhaul_opts
     configure_icmp_opts
     configure_xfrm_nat_opts
+    configure_ipx_bip_opts || return 1
 
     ACCEPT_UDP=0
     PORTS=""
@@ -3032,7 +3882,7 @@ setup_tunnel() { # iran | kharej
     ask_yn "Apply this configuration now?" y || { warn "Aborted - nothing was changed."; return 1; }
 
     fetch_core_binary 0 || { err "Cannot continue without the $CORE_NAME binary."; return 1; }
-    if [[ $LINK_TYPE == icmp ]] || { uses_xfrm_nat && [[ ${XFRM_NATT:-1} == 1 ]]; }; then
+    if [[ $LINK_TYPE == icmp ]] || uses_ipx_bip || { uses_xfrm_nat && [[ ${XFRM_NATT:-1} == 1 ]]; }; then
         ensure_python3 || return 1
     fi
     if [[ $ROLE == iran ]] && bh_needs_tls_cert; then
@@ -3077,6 +3927,13 @@ setup_tunnel() { # iran | kharej
             return 1
         fi
     fi
+    if uses_ipx_bip; then
+        if ! systemctl restart "$IPX_SVC"; then
+            err "$IPX_SVC failed to start:"
+            journalctl -u "$IPX_SVC" -n 15 --no-pager -o cat
+            return 1
+        fi
+    fi
     systemctl restart "$CORE_SVC"
 
     verify_setup "$start_ts"
@@ -3114,6 +3971,9 @@ setup_tunnel() { # iran | kharej
     if uses_xfrm_nat; then
         echo "  xfrmKey: ${XFRM_KEY:-$TOKEN} | xfrmNatt: $([[ ${XFRM_NATT:-1} == 1 ]] && echo "yes (UDP/${XFRM_NATT_PORT:-4500})" || echo "no (raw ESP proto 50)")"
     fi
+    if uses_ipx_bip; then
+        echo "  bipProto: ${BIP_PROTO:-58} | ipxTtl: ${IPX_TTL:-64} | ipxCrypto: ${IPX_CRYPTO:-1} | ipxKey: ${IPX_KEY:-$TOKEN} | ipxTun: ${IPX_IR_IP}/${IPX_KH_IP}"
+    fi
     if [[ $ROLE == kharej ]]; then
         echo
         warn "The core forwards every tunneled port to 127.0.0.1:<target port> ON THIS (Kharej) MACHINE."
@@ -3147,7 +4007,7 @@ verify_setup() { # start_ts
     info "Quick check (keep an eye on menu option 3 / 4 if this isn't confirmed yet)..."
     if [[ $ROLE == iran ]]; then
         if systemctl is-active -q "$CORE_SVC" && ctrl_ok; then
-            res ok "$CORE_NAME server is listening on $(bracket_addr "$TUN_IR_IP"):$CTRL_PORT ($PROTO)"
+            res ok "$CORE_NAME server is listening on $(bracket_addr "$(ctrl_bind_ip)"):$CTRL_PORT ($PROTO)"
             return 0
         fi
         res warn "Not confirmed yet - the service keeps retrying in the background. Check again in a few seconds (menu 3 / 4)."
@@ -3156,7 +4016,7 @@ verify_setup() { # start_ts
 
     log=$(core_log 300 "$ts")
     if grep -qiE "$LOG_OK_RE" <<< "$log"; then
-        res ok "Control channel established with $(bracket_addr "$TUN_IR_IP"):$CTRL_PORT"
+        res ok "Control channel established with $(bracket_addr "$(ctrl_bind_ip)"):$CTRL_PORT"
         return 0
     fi
     if grep -qE "$LOG_ERR_RE" <<< "$log"; then
@@ -3231,7 +4091,15 @@ show_status() {
     if uses_xfrm_nat; then
         echo "  XFRM/NAT   : ESP AES-256-GCM ($([[ ${XFRM_NATT:-1} == 1 ]] && echo "NAT-T UDP/${XFRM_NATT_PORT:-4500}" || echo "raw ESP proto 50"))"
     fi
-    if [[ $LINK_TYPE == direct ]]; then
+    if uses_ipx_bip; then
+        echo "  IPX/BIP    : $IPX_IFACE ($IPX_IR_IP <-> $IPX_KH_IP) | IPv4 proto ${BIP_PROTO:-58} | crypto=$([[ ${IPX_CRYPTO:-1} == 1 ]] && echo on || echo off)"
+        if [[ -s $IPX_HEALTH_FILE ]]; then
+            echo "  IPX health : $(cat "$IPX_HEALTH_FILE" 2>/dev/null)"
+        fi
+    fi
+    if uses_ipx_bip; then
+        echo "  Control    : $(ctrl_bind_ip):$CTRL_PORT   (inside $IPX_IFACE, MTU/MSS: $MTU_VAL/$MSS_VAL)"
+    elif [[ $LINK_TYPE == direct ]]; then
         echo "  Control    : $(bracket_addr "$TUN_IR_IP"):$CTRL_PORT   (direct mode: no MTU/MSS clamp applied)"
     else
         echo "  Control    : $TUN_IR_IP:$CTRL_PORT   MTU/MSS: $MTU_VAL/$MSS_VAL (fixed for IPv$IP_VER)"
@@ -3264,6 +4132,7 @@ show_status() {
     [[ $LINK_TYPE == icmp ]] && svcs+=("$ICMP_SVC")
     svcs+=("$LINK_SVC")
     uses_xfrm_nat && [[ ${XFRM_NATT:-1} == 1 ]] && svcs+=("$NATT_SVC")
+    uses_ipx_bip && svcs+=("$IPX_SVC")
     svcs+=("$CORE_SVC")
     for s in "${svcs[@]}"; do
         if systemctl is-active -q "$s"; then
@@ -3454,12 +4323,14 @@ diagnose() {
         elif { [[ $CORE == frp ]] && ctrl_proto_is_udp; } || bh_is_udp_tunnel; then
             res warn "UDP-based transport ($PROTO) cannot be probed with a plain TCP connect - read the client log below"
         else
-            timeout 3 bash -c "exec 3<>/dev/tcp/$PEER_IP/$CTRL_PORT" 2>/dev/null
+            local probe_ip
+            probe_ip=$(ctrl_peer_ip)
+            timeout 3 bash -c "exec 3<>/dev/tcp/$probe_ip/$CTRL_PORT" 2>/dev/null
             rc=$?
             case $rc in
-                0)   res warn "TCP connect to $(bracket_addr "$PEER_IP"):$CTRL_PORT works but no tunnel is established -> the program there hangs up (port owner / token / obfsKey / wsPath / protocol / profile / binary mismatch). Run Diagnose on the IRAN server." ;;
-                124) res bad "TCP connect to $(bracket_addr "$PEER_IP"):$CTRL_PORT TIMED OUT (packets dropped: MTU/firewall, or a blocked path in Direct mode)" ;;
-                *)   res bad "TCP connect to $(bracket_addr "$PEER_IP"):$CTRL_PORT REFUSED: nothing listens there (Iran $CORE_NAME not running / different port)" ;;
+                0)   res warn "TCP connect to $(bracket_addr "$probe_ip"):$CTRL_PORT works but no tunnel is established -> the program there hangs up (port owner / token / obfsKey / wsPath / protocol / profile / binary mismatch). Run Diagnose on the IRAN server." ;;
+                124) res bad "TCP connect to $(bracket_addr "$probe_ip"):$CTRL_PORT TIMED OUT (packets dropped: MTU/firewall, or a blocked path in Direct mode)" ;;
+                *)   res bad "TCP connect to $(bracket_addr "$probe_ip"):$CTRL_PORT REFUSED: nothing listens there (Iran $CORE_NAME not running / different port)" ;;
             esac
         fi
         echo
@@ -3498,6 +4369,31 @@ diagnose() {
         fi
     fi
 
+    if uses_ipx_bip; then
+        echo -e "\n${CYAN}TUN + IPX + BIP health service ($IPX_IFACE, IPv4 proto ${BIP_PROTO:-58})${NC}"
+        if systemctl is-active -q "$IPX_SVC"; then
+            res ok "$IPX_SVC active"
+        else
+            res bad "$IPX_SVC is $(systemctl is-active "$IPX_SVC") - check: journalctl -u $IPX_SVC -n 20"
+        fi
+        if [[ -s $IPX_HEALTH_FILE ]] && command -v python3 >/dev/null 2>&1; then
+            python3 - "$IPX_HEALTH_FILE" <<'IPXHEOF'
+import json, sys
+d = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+st = d.get("state", "?")
+print("  [HEALTH] state=%s proto=%s(%s) phys=%s(l2=%s) bpf=%s sendmmsg=%s rtt=%sms tx=%s rx=%s auth_fail=%s replay_drop=%s" % (
+    st, d.get("proto"), d.get("proto_hex"), d.get("phys_if"), d.get("l2_len"),
+    d.get("bpf_attached"), d.get("sendmmsg_ok"), d.get("rtt_ms"),
+    d.get("tx_pkts"), d.get("rx_pkts"), d.get("auth_fail"), d.get("replay_drop"),
+))
+if d.get("warning"):
+    print("  [WARN]   " + d["warning"])
+IPXHEOF
+        else
+            res warn "No health JSON yet at $IPX_HEALTH_FILE"
+        fi
+    fi
+
     echo -e "\n${CYAN}Other NAT rules that could hijack traffic${NC}"
     local foreign
     foreign=$(iptables -t nat -S 2>/dev/null | grep -E -- "-j (DNAT|REDIRECT)" | grep -v BHGT | head -n 8)
@@ -3523,7 +4419,7 @@ diagnose() {
 # ------------------------------------------------------------------------------
 test_connections() {
     echo -e "\n${CYAN}================ TEST CONNECTIONS (ALL PROTOCOLS BENCHMARK) ================${NC}"
-    info "This benchmarks Backhaul (15 protocols) and FRP (12 protocols) between Iran and Kharej,"
+    info "This benchmarks Backhaul (16 protocols) and FRP (13 protocols) between Iran and Kharej,"
     info "measures ping, jitter, download & upload speed (Mbps), loss and connect time,"
     info "scores every working protocol (0-100), and suggests the best one as the default tunnel."
     warn "Does NOT modify tunnel.conf or stop your existing tunnel services (uses temp BHTEST firewall rules)."
@@ -3621,9 +4517,9 @@ test_connections() {
         local sc
         echo
         info "Protocol suite to benchmark:"
-        echo "   1) All Backhaul + FRP protocols (27 total: 15 Backhaul + 12 FRP)"
-        echo "   2) Backhaul only (15 protocols)"
-        echo "   3) FRP only (12 protocols)"
+        echo "   1) All Backhaul + FRP protocols (29 total: 16 Backhaul + 13 FRP)"
+        echo "   2) Backhaul only (16 protocols)"
+        echo "   3) FRP only (13 protocols)"
         echo "   4) Quick top set (15 key protocols: tcp, tls, tlsmux, quic, kcp, h2, tspu, wssmux + FRP tcp, stealth, tls-frag, wss-stealth, obfs-kcp, quic-h3, quic-h3-obfs)"
         MENU_MAX=4
         ask_valid sc "Select suite" "1" valid_menu "Enter 1 to 4."
@@ -3685,9 +4581,11 @@ test_connections() {
         b_natt=$(pick_free_port "$excl_ports $b_sync $b_tgt" 39095)
     fi
 
-    local tmpdir bench_py cert_arg="" key_arg=""
+    local tmpdir bench_py ipx_bench_py cert_arg="" key_arg=""
     tmpdir=$(mktemp -d) || return 1
     bench_py="$tmpdir/bench.py"
+    ipx_bench_py="$tmpdir/ipx-bip.py"
+    write_ipx_helper "$ipx_bench_py"
     if [[ -s $TLS_CERT && -s $TLS_KEY ]]; then
         cert_arg="$TLS_CERT"
         key_arg="$TLS_KEY"
@@ -3714,13 +4612,17 @@ PAYLOAD_BUF = os.urandom(65536)
 
 BACKHAUL_ALL = [
     "tcp", "tcpmux", "udp", "ws", "wsmux", "wss", "wssmux",
-    "tls", "tlsmux", "quic", "kcp", "h2", "h2c", "tspu", "tcp-xfrm-nat",
+    "tls", "tlsmux", "quic", "kcp", "h2", "h2c", "tspu", "tcp-xfrm-nat", "tun-ipx-bip",
 ]
 FRP_ALL = [
     "tcp", "kcp", "quic", "websocket", "wss", "tls-frag",
-    "stealth", "wss-stealth", "obfs-kcp", "quic-h3", "quic-h3-obfs", "tcp-xfrm-nat",
+    "stealth", "wss-stealth", "obfs-kcp", "quic-h3", "quic-h3-obfs", "tcp-xfrm-nat", "tun-ipx-bip",
 ]
 BENCH_XFRM_REQID = 10048
+BENCH_IPX_IFACE = "ipx-b1"
+BENCH_IPX_IR = "10.201.99.1"
+BENCH_IPX_KH = "10.201.99.2"
+BENCH_BIP_PROTO = 58
 SOL_UDP = 17
 UDP_ENCAP = 100
 UDP_ENCAP_ESPINUDP = 2
@@ -3948,6 +4850,88 @@ def bench_xfrm_down(ctx):
             pass
 
 
+def bench_ipx_up(role, ipx_py, local_ip, remote_ip, token, tmpdir):
+    local_ip = norm_ip(local_ip)
+    remote_ip = norm_ip(remote_ip)
+    if is_ipv6(local_ip) or is_ipv6(remote_ip):
+        return None, "tun-ipx-bip requires IPv4 underlay (IPv4 proto 58)"
+    if not ipx_py or not os.path.isfile(ipx_py):
+        return None, "missing ipx-bip.py helper"
+    if not os.path.exists("/dev/net/tun"):
+        return None, "/dev/net/tun unavailable"
+    self_ip = BENCH_IPX_IR if role == "iran" else BENCH_IPX_KH
+    peer_ip = BENCH_IPX_KH if role == "iran" else BENCH_IPX_IR
+    health_p = os.path.join(tmpdir, "ipx-bench-health.json")
+    log_p = os.path.join(tmpdir, "ipx-bench.log")
+    if os.path.exists(health_p):
+        try:
+            os.remove(health_p)
+        except Exception:
+            pass
+    if IPT4:
+        ipt_insert(IPT4, ["INPUT", "-s", remote_ip, "-p", str(BENCH_BIP_PROTO), "-j", "ACCEPT"])
+        ipt_insert(IPT4, ["OUTPUT", "-d", remote_ip, "-p", str(BENCH_BIP_PROTO), "-j", "ACCEPT"])
+        ipt_insert(IPT4, ["INPUT", "-i", BENCH_IPX_IFACE, "-j", "ACCEPT"])
+        ipt_insert(IPT4, ["OUTPUT", "-o", BENCH_IPX_IFACE, "-j", "ACCEPT"])
+        for ch, flag in (("OUTPUT", "-o"), ("INPUT", "-i")):
+            run_quiet(IPT4 + ["-t", "mangle", "-I", ch, "1", flag, BENCH_IPX_IFACE, "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-m", "comment", "--comment", TAG, "-j", "TCPMSS", "--set-mss", "1240"])
+    log_f = open(log_p, "w", encoding="utf-8")
+    proc = subprocess.Popen(
+        [
+            sys.executable, ipx_py,
+            "--role", role,
+            "--iface", BENCH_IPX_IFACE,
+            "--local", local_ip,
+            "--remote", remote_ip,
+            "--self-ip", self_ip,
+            "--peer-ip", peer_ip,
+            "--pfx", "30",
+            "--mtu", "1400",
+            "--bip-proto", str(BENCH_BIP_PROTO),
+            "--ttl", "64",
+            "--crypto", "1",
+            "--key", "BENCH|" + token,
+            "--batch", "16",
+            "--health-file", health_p,
+        ],
+        stdout=log_f,
+        stderr=subprocess.STDOUT,
+    )
+    log_f.close()
+    end_t = time.monotonic() + 4.0
+    while time.monotonic() < end_t:
+        if proc.poll() is not None:
+            return None, tail_log(log_p, 90) or "ipx-bip exited"
+        r = run_quiet(["ip", "-4", "addr", "show", "dev", BENCH_IPX_IFACE])
+        if r and ("inet %s/" % self_ip) in r.stdout:
+            return {"proc": proc, "health_p": health_p, "log_p": log_p}, ""
+        time.sleep(0.15)
+    stop_proc(proc)
+    return None, tail_log(log_p, 90) or "ipx-b1 timed out"
+
+
+def bench_ipx_diag(ctx):
+    if not ctx:
+        return ""
+    try:
+        with open(ctx["health_p"], "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if d.get("tx_pkts", 0) > 0 and d.get("rx_pkts", 0) == 0:
+            return "IPv4 proto %s blocked (tx=%s rx=0)" % (d.get("proto", BENCH_BIP_PROTO), d.get("tx_pkts"))
+        if d.get("warning"):
+            return str(d["warning"])[:90]
+    except Exception:
+        pass
+    return ""
+
+
+def bench_ipx_down(ctx):
+    if not ctx:
+        return
+    stop_proc(ctx.get("proc"))
+    run_quiet(["ip", "link", "del", BENCH_IPX_IFACE])
+
+
 def stop_proc(proc):
     if proc is None:
         return
@@ -4017,7 +5001,7 @@ def ensure_cert(tmpdir, cert_path, key_path):
 
 
 def write_bh_conf(path, role, proto, bind_or_remote, ctrl_port, fwd_port, tgt_port, token, cert, key):
-    bh_proto = "tcp" if proto == "tcp-xfrm-nat" else proto
+    bh_proto = "tcp" if proto in ("tcp-xfrm-nat", "tun-ipx-bip") else proto
     lines = []
     if role == "iran":
         lines += [
@@ -4151,7 +5135,7 @@ def write_frp_conf(path, role, proto, bind_or_remote, ctrl_port, aux_port, fwd_p
             "]",
         ]
     else:
-        cli_proto = "quic-h3" if proto == "quic-h3-obfs" else ("tcp" if proto == "tcp-xfrm-nat" else proto)
+        cli_proto = "quic-h3" if proto == "quic-h3-obfs" else ("tcp" if proto in ("tcp-xfrm-nat", "tun-ipx-bip") else proto)
         lines += [
             'serverAddr = "%s"' % bind_or_remote,
             "serverPort = %d" % ctrl_port,
@@ -4908,6 +5892,7 @@ def print_live_row(idx, total, core, proto, res):
 def run_iran(args):
     active_proc = [None]
     active_xfrm = [None]
+    active_ipx = [None]
     fw_apply("iran", args.ipver, args.bind, args.peer, args.sync_port, args.ctrl_port)
     cert, key = ("", "")
     if args.has_bh:
@@ -4995,8 +5980,22 @@ def run_iran(args):
             active_proc[0] = None
             bench_xfrm_down(active_xfrm[0])
             active_xfrm[0] = None
+            bench_ipx_down(active_ipx[0])
+            active_ipx[0] = None
             wait_port_free(args.ctrl_port, 2.0)
             wait_port_free(args.fwd_port, 1.5)
+
+            eff_bind = args.bind
+            if proto == "tun-ipx-bip":
+                ictx, ierr = bench_ipx_up("iran", args.ipx_py, ir_local_ip, kh_peer_ip, args.token, args.tmpdir)
+                if not ictx:
+                    res = {"core": core, "proto": proto, "status": "FAIL", "error": "IPX: " + ierr}
+                    send_json(conn, {"ok": False, "error": res["error"]})
+                    results.append(res)
+                    print_live_row(idx, total, core, proto, res)
+                    continue
+                active_ipx[0] = ictx
+                eff_bind = BENCH_IPX_IR
 
             if proto == "tcp-xfrm-nat":
                 xctx, xerr = bench_xfrm_up("iran", ir_local_ip, kh_peer_ip, args.ctrl_port, args.natt_port, kh_natt, args.token)
@@ -5018,11 +6017,11 @@ def run_iran(args):
             conf_p = os.path.join(args.tmpdir, "srv_%s_%s.toml" % (core, proto))
             log_p = os.path.join(args.tmpdir, "srv_%s_%s.log" % (core, proto))
             if core == "backhaul":
-                write_bh_conf(conf_p, "iran", proto, args.bind, args.ctrl_port, args.fwd_port, tgt_port, args.token, cert, key)
+                write_bh_conf(conf_p, "iran", proto, eff_bind, args.ctrl_port, args.fwd_port, tgt_port, args.token, cert, key)
                 bin_p = args.bh_bin
                 chk_proto = "udp" if proto in BH_UDP_TUNNEL else "tcp"
             else:
-                write_frp_conf(conf_p, "iran", proto, args.bind, args.ctrl_port, args.aux_port, args.fwd_port, tgt_port, args.token, obfs_key)
+                write_frp_conf(conf_p, "iran", proto, eff_bind, args.ctrl_port, args.aux_port, args.fwd_port, tgt_port, args.token, obfs_key)
                 bin_p = args.frps_bin
                 chk_proto = "udp" if proto in FRP_UDP_PROTOS else "tcp"
 
@@ -5047,6 +6046,8 @@ def run_iran(args):
                 active_proc[0] = None
                 bench_xfrm_down(active_xfrm[0])
                 active_xfrm[0] = None
+                bench_ipx_down(active_ipx[0])
+                active_ipx[0] = None
                 res = {"core": core, "proto": proto, "status": "FAIL", "error": err_txt}
                 send_json(conn, {"ok": False, "error": err_txt})
                 results.append(res)
@@ -5067,11 +6068,17 @@ def run_iran(args):
                     m = measure_tcp(args.fwd_port, args.pings, max_bytes, max_secs, hs_timeout, proc, log_p)
                 res = {"core": core, "proto": proto}
                 res.update(m)
+                if proto == "tun-ipx-bip" and res.get("status") != "PASS":
+                    hint = bench_ipx_diag(active_ipx[0])
+                    if hint:
+                        res["error"] = hint
 
             stop_proc(proc)
             active_proc[0] = None
             bench_xfrm_down(active_xfrm[0])
             active_xfrm[0] = None
+            bench_ipx_down(active_ipx[0])
+            active_ipx[0] = None
             results.append(res)
             print_live_row(idx, total, core, proto, res)
             send_json(conn, {"cmd": "result", "result": res})
@@ -5085,6 +6092,7 @@ def run_iran(args):
     finally:
         stop_proc(active_proc[0])
         bench_xfrm_down(active_xfrm[0])
+        bench_ipx_down(active_ipx[0])
         if conn:
             try:
                 conn.close()
@@ -5100,6 +6108,7 @@ def run_iran(args):
 def run_kharej(args):
     active_proc = [None]
     active_xfrm = [None]
+    active_ipx = [None]
     stop_evt = threading.Event()
     start_tcp_bench_server(args.tgt_port, stop_evt)
     start_udp_bench_server(args.tgt_port, stop_evt)
@@ -5161,6 +6170,23 @@ def run_kharej(args):
             active_proc[0] = None
             bench_xfrm_down(active_xfrm[0])
             active_xfrm[0] = None
+            bench_ipx_down(active_ipx[0])
+            active_ipx[0] = None
+
+            eff_peer = args.peer
+            if proto == "tun-ipx-bip":
+                ictx, ierr = bench_ipx_up("kharej", args.ipx_py, kh_local_ip, args.peer, args.token, args.tmpdir)
+                if not ictx:
+                    send_json(conn, {"cmd": "client_err", "error": "IPX: " + ierr})
+                    res_raw = f_in.readline()
+                    if not res_raw:
+                        break
+                    res = json.loads(res_raw).get("result", {"core": core, "proto": proto, "status": "FAIL", "error": "IPX: " + ierr})
+                    results.append(res)
+                    print_live_row(idx, total, core, proto, res)
+                    continue
+                active_ipx[0] = ictx
+                eff_peer = BENCH_IPX_IR
 
             if proto == "tcp-xfrm-nat":
                 xctx, xerr = bench_xfrm_up("kharej", kh_local_ip, args.peer, ctrl_port, args.natt_port, ir_natt, args.token)
@@ -5178,10 +6204,10 @@ def run_kharej(args):
             conf_p = os.path.join(args.tmpdir, "cli_%s_%s.toml" % (core, proto))
             log_p = os.path.join(args.tmpdir, "cli_%s_%s.log" % (core, proto))
             if core == "backhaul":
-                write_bh_conf(conf_p, "kharej", proto, args.peer, ctrl_port, fwd_port, args.tgt_port, args.token, "", "")
+                write_bh_conf(conf_p, "kharej", proto, eff_peer, ctrl_port, fwd_port, args.tgt_port, args.token, "", "")
                 bin_p = args.bh_bin
             else:
-                write_frp_conf(conf_p, "kharej", proto, args.peer, ctrl_port, 0, fwd_port, args.tgt_port, args.token, obfs_key)
+                write_frp_conf(conf_p, "kharej", proto, eff_peer, ctrl_port, 0, fwd_port, args.tgt_port, args.token, obfs_key)
                 bin_p = args.frpc_bin
 
             log_f = open(log_p, "w", encoding="utf-8")
@@ -5203,6 +6229,8 @@ def run_kharej(args):
             active_proc[0] = None
             bench_xfrm_down(active_xfrm[0])
             active_xfrm[0] = None
+            bench_ipx_down(active_ipx[0])
+            active_ipx[0] = None
             if not res_raw:
                 print("[!] Iran server disconnected during result.", flush=True)
                 break
@@ -5226,6 +6254,7 @@ def run_kharej(args):
         stop_evt.set()
         stop_proc(active_proc[0])
         bench_xfrm_down(active_xfrm[0])
+        bench_ipx_down(active_ipx[0])
         try:
             conn.close()
         except Exception:
@@ -5265,6 +6294,7 @@ def main():
     ap.add_argument("--tmpdir", required=True)
     ap.add_argument("--report-path", default="")
     ap.add_argument("--rec-json", default="")
+    ap.add_argument("--ipx-py", default="")
     args = ap.parse_args()
     try:
         if args.role == "iran":
@@ -5318,7 +6348,8 @@ BENCH_EOF
         --link-label "$b_link_label" \
         --tmpdir "$tmpdir" \
         --report-path "$LAST_BENCH_REPORT" \
-        --rec-json "$rec_json"
+        --rec-json "$rec_json" \
+        --ipx-py "$ipx_bench_py"
     local py_rc=$?
 
     if [[ -s $rec_json ]]; then
@@ -5396,6 +6427,9 @@ restart_services() {
     if uses_xfrm_nat && [[ ${XFRM_NATT:-1} == 1 ]]; then
         systemctl restart "$NATT_SVC"
     fi
+    if uses_ipx_bip; then
+        systemctl restart "$IPX_SVC"
+    fi
     systemctl restart "$CORE_SVC"
     ok "$LINK_LABEL and $CORE_NAME restarted."
 }
@@ -5430,8 +6464,8 @@ uninstall_all() {
     echo
     warn "This removes the tunnel, services, firewall rules and config of THIS tunnel only."
     ask_yn "Really uninstall?" n || return 0
-    systemctl stop "$BACKHAUL_SVC" "$FRP_SVC" "$LEGACY_FRP_SVC" "$NATT_SVC" "$LINK_SVC" "$ICMP_SVC" >/dev/null 2>&1
-    systemctl disable "$BACKHAUL_SVC" "$FRP_SVC" "$LEGACY_FRP_SVC" "$NATT_SVC" "$LINK_SVC" "$ICMP_SVC" >/dev/null 2>&1
+    systemctl stop "$BACKHAUL_SVC" "$FRP_SVC" "$LEGACY_FRP_SVC" "$IPX_SVC" "$NATT_SVC" "$LINK_SVC" "$ICMP_SVC" >/dev/null 2>&1
+    systemctl disable "$BACKHAUL_SVC" "$FRP_SVC" "$LEGACY_FRP_SVC" "$IPX_SVC" "$NATT_SVC" "$LINK_SVC" "$ICMP_SVC" >/dev/null 2>&1
     for b in "$BACKHAUL_BIN" "$FRPS_BIN" "$FRPC_BIN" "$LEGACY_FRPS_BIN" "$LEGACY_FRPC_BIN"; do
         pkill -f -- "$b -c $CONFIG_DIR/" 2>/dev/null
     done
@@ -5456,12 +6490,13 @@ uninstall_all() {
             done < <(ip6tables -t "$t" -S 2>/dev/null | grep -E -- "--comment \"?(BHGT|BHTEST)\"?( |$)")
         fi
     done
-    rm -f "$UNIT_DIR/$BACKHAUL_SVC" "$UNIT_DIR/$FRP_SVC" "$UNIT_DIR/$LEGACY_FRP_SVC" "$UNIT_DIR/$NATT_SVC" "$UNIT_DIR/$ICMP_SVC" "$UNIT_DIR/$LINK_SVC"
+    rm -f "$UNIT_DIR/$BACKHAUL_SVC" "$UNIT_DIR/$FRP_SVC" "$UNIT_DIR/$LEGACY_FRP_SVC" "$UNIT_DIR/$IPX_SVC" "$UNIT_DIR/$NATT_SVC" "$UNIT_DIR/$ICMP_SVC" "$UNIT_DIR/$LINK_SVC" "$IPX_HEALTH_FILE"
     systemctl daemon-reload
     ip link del gretun1 2>/dev/null
     ip link del gretap1 2>/dev/null
     ip link del ipip1 2>/dev/null
     ip link del icmp1 2>/dev/null
+    ip link del "$IPX_IFACE" 2>/dev/null
     rm -rf "$CONFIG_DIR"
     rm -f "$BACKHAUL_BIN" "$FRPS_BIN" "$FRPC_BIN" "$LEGACY_FRPS_BIN" "$LEGACY_FRPC_BIN"
     ok "Tunnel, services and firewall rules removed (the shared $LEGACY_BIN, if any, was not touched)."
